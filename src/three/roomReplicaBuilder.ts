@@ -1526,6 +1526,32 @@ function buildDepthWireframeReplicaGroup(
   return root;
 }
 
+function applyAsyncRoomTexture(
+  mat: THREE.MeshBasicMaterial,
+  texUrl: string,
+  maxAnisotropy: number,
+  onTextureReady?: () => void
+): void {
+  if (!texUrl) return;
+  const img = new Image();
+  img.onload = () => {
+    const tex = new THREE.Texture(img);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.wrapS = THREE.ClampToEdgeWrapping;
+    tex.wrapT = THREE.ClampToEdgeWrapping;
+    tex.anisotropy = Math.min(16, Math.max(1, maxAnisotropy));
+    tex.minFilter = THREE.LinearMipmapLinearFilter;
+    tex.magFilter = THREE.LinearFilter;
+    tex.generateMipmaps = true;
+    tex.needsUpdate = true;
+    mat.map = tex;
+    mat.color.setHex(0xffffff);
+    mat.needsUpdate = true;
+    onTextureReady?.();
+  };
+  img.src = texUrl;
+}
+
 function buildFourWallWireframeRoomGroup(
   sceneData: RoomReplicaScene,
   fourWallRoom: FourWallRoomData,
@@ -1536,8 +1562,8 @@ function buildFourWallWireframeRoomGroup(
   const root = new THREE.Group();
   root.name = 'Replica_FourWallCADRoom';
 
-  const W = Math.max(2.6, sceneData.roomWidthM);
-  const D = Math.max(2.6, sceneData.roomDepthM);
+  const W = Math.max(1.5, sceneData.roomWidthM);
+  const D = Math.max(1.5, sceneData.roomDepthM);
   const H = Math.max(2.1, sceneData.ceilingHeightCm / 100);
   const isBp = renderMode === 'blueprint';
   const isTextured = renderMode === 'textured';
@@ -1545,25 +1571,29 @@ function buildFourWallWireframeRoomGroup(
   const lineColor = isBp ? 0x38bdf8 : 0x1e293b;
   const strongLineColor = isBp ? 0x7dd3fc : 0x0f172a;
 
-  // 1. Exact-Footprint W x D Architectural Floor Tile Grid grounded cleanly at Y = 0 (zero overhang!)
+  // 1. Clean Neutral Architectural Floor Plane grounded at Y = 0 (no distorted floor photo judging)
   const floorGroup = new THREE.Group();
   floorGroup.name = 'Replica_FourWallFloor';
   const halfW = W * 0.5;
   const halfD = D * 0.5;
 
-  const baseGeo = new THREE.PlaneGeometry(W, D);
+  const baseGeo = new THREE.PlaneGeometry(W + 0.02, D + 0.02);
   baseGeo.rotateX(-Math.PI / 2);
   const baseMat = new THREE.MeshBasicMaterial({
-    color: isBp ? 0x0b1324 : isTextured ? new THREE.Color(sceneData.floorColor) : 0xf9fafb,
+    color: isBp
+      ? 0x091020
+      : isTextured
+        ? new THREE.Color('#dfe2e7')
+        : 0xfbfcfd,
     polygonOffset: true,
     polygonOffsetFactor: 3,
     polygonOffsetUnits: 3,
   });
   const basePlane = new THREE.Mesh(baseGeo, baseMat);
-  basePlane.position.set(0, -0.002, 0);
+  basePlane.position.set(0, 0, 0);
   floorGroup.add(basePlane);
 
-  const tileSize = 0.6;
+  const tileSize = 0.65;
   const gridVerts: number[] = [];
   for (let x = -halfW + tileSize; x < halfW - 0.05; x += tileSize) {
     gridVerts.push(x, 0.002, -halfD, x, 0.002, halfD);
@@ -1578,44 +1608,51 @@ function buildFourWallWireframeRoomGroup(
     new THREE.LineBasicMaterial({
       color: isBp ? 0x38bdf8 : 0x64748b,
       transparent: true,
-      opacity: isTextured ? 0.22 : isBp ? 0.34 : 0.3,
+      opacity: isTextured ? 0.12 : isBp ? 0.22 : 0.16,
       depthWrite: false,
     })
   );
   gridLines.renderOrder = 3;
   floorGroup.add(gridLines);
 
-  const floorBorderVerts = [
-    -halfW, 0.003, -halfD, halfW, 0.003, -halfD,
-    halfW, 0.003, -halfD, halfW, 0.003, halfD,
-    halfW, 0.003, halfD, -halfW, 0.003, halfD,
-    -halfW, 0.003, halfD, -halfW, 0.003, -halfD,
-  ];
-  const floorBorderGeo = new THREE.BufferGeometry();
-  floorBorderGeo.setAttribute('position', new THREE.Float32BufferAttribute(floorBorderVerts, 3));
-  floorGroup.add(
-    new THREE.LineSegments(
-      floorBorderGeo,
-      new THREE.LineBasicMaterial({
-        color: strongLineColor,
-        transparent: true,
-        opacity: isBp ? 0.65 : 0.58,
-        depthWrite: false,
-      })
-    )
-  );
+  // Only draw subtle CAD box perimeter outlines in Wireframe/Blueprint — Photo mode flows seamlessly!
+  if (!isTextured) {
+    const floorBorderVerts = [
+      -halfW, 0.003, -halfD, halfW, 0.003, -halfD,
+      halfW, 0.003, -halfD, halfW, 0.003, halfD,
+      halfW, 0.003, halfD, -halfW, 0.003, halfD,
+      -halfW, 0.003, halfD, -halfW, 0.003, -halfD,
+    ];
+    const floorBorderGeo = new THREE.BufferGeometry();
+    floorBorderGeo.setAttribute('position', new THREE.Float32BufferAttribute(floorBorderVerts, 3));
+    floorGroup.add(
+      new THREE.LineSegments(
+        floorBorderGeo,
+        new THREE.LineBasicMaterial({
+          color: strongLineColor,
+          transparent: true,
+          opacity: isBp ? 0.36 : 0.26,
+          depthWrite: false,
+        })
+      )
+    );
+  }
   root.add(floorGroup);
 
-  // 2. Architectural Ceiling Soffit (FrontSide facing downward so top-down orbit never blocks view)
+  // 2. Clean Architectural Ceiling Soffit (FrontSide facing downward so top-down orbit never blocks view)
   const ceilingGroup = new THREE.Group();
   ceilingGroup.name = 'Replica_FourWallCeiling';
-  const ceilGeo = new THREE.PlaneGeometry(W, D);
+  const ceilGeo = new THREE.PlaneGeometry(W + 0.02, D + 0.02);
   ceilGeo.rotateX(Math.PI / 2);
+  const ceilTint = new THREE.Color(sceneData.ceilingColor || '#f3f4f6').lerp(
+    new THREE.Color(0xf6f7f9),
+    0.55
+  );
   const ceilMat = new THREE.MeshBasicMaterial({
-    color: isBp ? 0x0d1629 : isTextured ? new THREE.Color(sceneData.ceilingColor) : 0xf8fafc,
+    color: isBp ? 0x0b1324 : isTextured ? ceilTint : 0xfbfcfd,
     side: THREE.FrontSide,
-    transparent: true,
-    opacity: isBp ? 0.92 : 0.96,
+    transparent: !isTextured,
+    opacity: isTextured ? 1.0 : isBp ? 0.92 : 0.94,
     polygonOffset: true,
     polygonOffsetFactor: 2,
     polygonOffsetUnits: 2,
@@ -1624,25 +1661,27 @@ function buildFourWallWireframeRoomGroup(
   ceilPlane.position.set(0, H, 0);
   ceilingGroup.add(ceilPlane);
 
-  const ceilBorderVerts = [
-    -halfW, H, -halfD, halfW, H, -halfD,
-    halfW, H, -halfD, halfW, H, halfD,
-    halfW, H, halfD, -halfW, H, halfD,
-    -halfW, H, halfD, -halfW, H, -halfD,
-  ];
-  const ceilBorderGeo = new THREE.BufferGeometry();
-  ceilBorderGeo.setAttribute('position', new THREE.Float32BufferAttribute(ceilBorderVerts, 3));
-  ceilingGroup.add(
-    new THREE.LineSegments(
-      ceilBorderGeo,
-      new THREE.LineBasicMaterial({
-        color: strongLineColor,
-        transparent: true,
-        opacity: isBp ? 0.65 : 0.55,
-        depthWrite: false,
-      })
-    )
-  );
+  if (!isTextured) {
+    const ceilBorderVerts = [
+      -halfW, H, -halfD, halfW, H, -halfD,
+      halfW, H, -halfD, halfW, H, halfD,
+      halfW, H, halfD, -halfW, H, halfD,
+      -halfW, H, halfD, -halfW, H, -halfD,
+    ];
+    const ceilBorderGeo = new THREE.BufferGeometry();
+    ceilBorderGeo.setAttribute('position', new THREE.Float32BufferAttribute(ceilBorderVerts, 3));
+    ceilingGroup.add(
+      new THREE.LineSegments(
+        ceilBorderGeo,
+        new THREE.LineBasicMaterial({
+          color: strongLineColor,
+          transparent: true,
+          opacity: isBp ? 0.36 : 0.26,
+          depthWrite: false,
+        })
+      )
+    );
+  }
   root.add(ceilingGroup);
 
   // 3. Four Inward-Facing Wall Sub-Groups (FrontSide enables seamless automatic 360° cutaway in Full Room mode)
@@ -1665,7 +1704,7 @@ function buildFourWallWireframeRoomGroup(
     wallGroup.position.set(tf.pos[0], tf.pos[1], tf.pos[2]);
     wallGroup.rotation.y = tf.rotY;
 
-    const wallGeo = new THREE.PlaneGeometry(tf.span, H);
+    const wallGeo = new THREE.PlaneGeometry(tf.span + 0.012, H + 0.012);
     const texUrl = wallData
       ? isBp
         ? wallData.blueprintDataUrl
@@ -1683,49 +1722,38 @@ function buildFourWallWireframeRoomGroup(
     });
 
     if (texUrl) {
-      const img = new Image();
-      img.onload = () => {
-        const tex = new THREE.Texture(img);
-        tex.colorSpace = THREE.SRGBColorSpace;
-        tex.anisotropy = Math.min(8, Math.max(1, maxAnisotropy));
-        tex.minFilter = THREE.LinearMipmapLinearFilter;
-        tex.magFilter = THREE.LinearFilter;
-        tex.generateMipmaps = true;
-        tex.needsUpdate = true;
-        wallMat.map = tex;
-        wallMat.needsUpdate = true;
-        onTextureReady?.();
-      };
-      img.src = texUrl;
+      applyAsyncRoomTexture(wallMat, texUrl, maxAnisotropy, onTextureReady);
     }
 
     const wallPlane = new THREE.Mesh(wallGeo, wallMat);
     wallPlane.renderOrder = 2;
     wallGroup.add(wallPlane);
 
-    // Crisp architectural wall perimeter border (only rendered as a thin inward-facing frame)
-    const hw = tf.span * 0.5;
-    const hh = H * 0.5;
-    const zOff = 0.004;
-    const frameVerts = [
-      -hw, -hh, zOff, hw, -hh, zOff,
-      hw, -hh, zOff, hw, hh, zOff,
-      hw, hh, zOff, -hw, hh, zOff,
-      -hw, hh, zOff, -hw, -hh, zOff,
-    ];
-    const frameGeo = new THREE.BufferGeometry();
-    frameGeo.setAttribute('position', new THREE.Float32BufferAttribute(frameVerts, 3));
-    const frameLines = new THREE.LineSegments(
-      frameGeo,
-      new THREE.LineBasicMaterial({
-        color: lineColor,
-        transparent: true,
-        opacity: isTextured ? 0.35 : isBp ? 0.65 : 0.55,
-        depthWrite: false,
-      })
-    );
-    frameLines.renderOrder = 5;
-    wallGroup.add(frameLines);
+    // Delicate architectural drafting frame in Wireframe/Blueprint modes — zero black box lines in Photo mode!
+    if (!isTextured) {
+      const hw = tf.span * 0.5;
+      const hh = H * 0.5;
+      const zOff = 0.004;
+      const frameVerts = [
+        -hw, -hh, zOff, hw, -hh, zOff,
+        hw, -hh, zOff, hw, hh, zOff,
+        hw, hh, zOff, -hw, hh, zOff,
+        -hw, hh, zOff, -hw, -hh, zOff,
+      ];
+      const frameGeo = new THREE.BufferGeometry();
+      frameGeo.setAttribute('position', new THREE.Float32BufferAttribute(frameVerts, 3));
+      const frameLines = new THREE.LineSegments(
+        frameGeo,
+        new THREE.LineBasicMaterial({
+          color: lineColor,
+          transparent: true,
+          opacity: isBp ? 0.36 : 0.24,
+          depthWrite: false,
+        })
+      );
+      frameLines.renderOrder = 5;
+      wallGroup.add(frameLines);
+    }
 
     root.add(wallGroup);
   }
@@ -1764,8 +1792,8 @@ function disposeGroupChildren(parent: THREE.Group): void {
 
 /**
  * Manages the 3D Room Replica inside the viewport:
- * - When `sceneData.fourWallRoom` is available (4-Wall Room Capture), renders the 4-wall
- *   architectural CAD wireframe room with O(1) cutaway wall visibility switching.
+ * - When `sceneData.fourWallRoom` is available (4-Wall Room Capture), renders the 6-face
+ *   seamless stitched 3D room (4 walls + floor + ceiling) with O(1) cutaway wall switching.
  * - When `sceneData.depthMesh` is available, renders the single-view 3D depth-displaced CAD wireframe.
  * - Falls back gracefully to procedural furniture meshes for legacy scenes.
  */
@@ -1798,7 +1826,7 @@ export function createRoomReplicaRig(
     const hasDepthMesh = !hasFourWall && Boolean(sceneData.depthMesh);
     const featCount = sceneData.architecturalFeatures?.length ?? 0;
     const nextKey = hasFourWall
-      ? `fourwall|${sceneData.capturedAt}|${renderMode}|${sceneData.roomWidthM.toFixed(2)}|${sceneData.roomDepthM.toFixed(2)}|${sceneData.ceilingHeightCm}`
+      ? `fourwall|${sceneData.capturedAt}|${renderMode}|${sceneData.roomWidthM.toFixed(2)}|${sceneData.roomDepthM.toFixed(2)}|${sceneData.ceilingHeightCm}|${sceneData.fourWallRoom?.lensFovDeg ?? 0}`
       : hasDepthMesh
         ? `depth|${sceneData.capturedAt}|${renderMode}|${sceneData.ceilingHeightCm}|${sceneData.depthMesh!.gridW}x${sceneData.depthMesh!.gridH}`
         : `proc|${sceneData.capturedAt}|${sceneData.objects.length}|${featCount}|${sceneData.ceilingHeightCm}`;

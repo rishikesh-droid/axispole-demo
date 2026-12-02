@@ -414,6 +414,44 @@ export interface WallDetectedObstacle {
   depthM: number;
 }
 
+export interface WallCaptureOrientation {
+  /** Magnetic/relative compass heading in degrees [0, 360) when wall was captured */
+  headingDeg: number | null;
+  /** Camera vertical pitch in degrees (0 = level, + = tilted up, - = tilted down) */
+  pitchDeg: number;
+  /** Camera roll in degrees */
+  rollDeg: number;
+  /** Source of orientation reading */
+  source: 'compass' | 'gyro' | 'estimated';
+}
+
+export interface WallCornerPoint {
+  /** Normalized horizontal coordinate in photo [0, 1] */
+  u: number;
+  /** Normalized vertical coordinate in photo [0, 1] */
+  v: number;
+}
+
+export interface WallDepthQuad {
+  tl: WallCornerPoint;
+  tr: WallCornerPoint;
+  br: WallCornerPoint;
+  bl: WallCornerPoint;
+}
+
+export interface WallCornerQuad {
+  tl: WallCornerPoint;
+  tr: WallCornerPoint;
+  br: WallCornerPoint;
+  bl: WallCornerPoint;
+  /** Outer perspective depth handles radiating along receding side walls to tune room depth */
+  depthQuad?: WallDepthQuad;
+  /** CV corner detection confidence score in [0, 1] */
+  confidence: number;
+  /** Whether corners were detected automatically by CV, refined by user, or defaulted */
+  source: 'cv-auto' | 'user-adjusted' | 'default';
+}
+
 export interface CapturedWallImage {
   slot: RoomWallSlotId;
   sourceDataUrl: string;
@@ -422,6 +460,8 @@ export interface CapturedWallImage {
   aspectRatio: number;
   dominantHex: string;
   detectedObstacles: WallDetectedObstacle[];
+  orientation?: WallCaptureOrientation;
+  cornerQuad?: WallCornerQuad;
 }
 
 export interface FourWallRoomData {
@@ -432,6 +472,24 @@ export interface FourWallRoomData {
   estimatedCeilingCm: number;
   floorColorHex: string;
   ceilingColorHex: string;
+  /** Seamlessly projected 3D floor textures stitched from all 4 room walls */
+  floorPhotoDataUrl?: string;
+  floorCadDataUrl?: string;
+  floorBlueprintDataUrl?: string;
+  /** Seamlessly projected 3D ceiling textures stitched from all 4 room walls */
+  ceilingPhotoDataUrl?: string;
+  ceilingCadDataUrl?: string;
+  ceilingBlueprintDataUrl?: string;
+  /** Effective horizontal lens FOV (degrees) used for 3D inverse room-box projection */
+  lensFovDeg?: number;
+  /** True when live phone compass headings guided wall direction & yaw alignment */
+  compassAligned?: boolean;
+  /** Seam alignment confidence score (0-100) */
+  seamMatchPct?: number;
+  /** True when CV corner detection + projective homography warp rectified the 4 wall photos */
+  cvCornerWarped?: boolean;
+  /** Average CV corner detection confidence (0-100) */
+  cvAvgConfidence?: number;
 }
 
 export interface RoomReplicaScene {

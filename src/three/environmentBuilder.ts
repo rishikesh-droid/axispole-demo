@@ -1206,8 +1206,17 @@ export function createEnvironmentRig(
     }
 
     // Scanned 3D Room Replica (4-Wall Architectural Wireframe, Depth Mesh, or Procedural Fallback)
+    const syncedReplica =
+      roomReplica && hasFourWallReplica
+        ? {
+            ...roomReplica,
+            roomWidthM: W,
+            roomDepthM: D,
+            ceilingHeightCm: config.ceilingHeightCm,
+          }
+        : roomReplica ?? null;
     roomReplicaRig.update(
-      roomReplica ?? null,
+      syncedReplica,
       isReplica,
       showInferredObjects,
       replicaRenderMode,

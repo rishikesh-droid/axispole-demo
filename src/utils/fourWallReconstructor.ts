@@ -4,37 +4,51 @@ import type {
   RoomReplicaScene,
   RoomWallSlotId,
   RoomWallViewMode,
+  WallCaptureOrientation,
+  WallCornerQuad,
   WallDetectedObstacle,
 } from '../types/pole';
+import {
+  estimateDefaultLensFovDeg,
+  type WallSourceBuffer,
+} from './seamlessRoomStitcher';
+import {
+  computeDefaultDepthQuad,
+  computeDepthExpansionFromQuad,
+  detectWallCornerQuad,
+  mergeFourWarpedWallsSeamlessly,
+  scaleCornerQuad,
+  warpWallWithHomography,
+} from './cvCornerWarp';
 
-export const WALL_SLOT_ORDER: RoomWallSlotId[] = ['back', 'right', 'front', 'left'];
+export const WALL_SLOT_ORDER: RoomWallSlotId[] = ['back', 'front', 'left', 'right'];
 
 export const WALL_SLOT_META: Record<
   RoomWallSlotId,
   { title: string; shortLabel: string; hint: string; stepNumber: number }
 > = {
   back: {
-    title: 'Back Wall',
-    shortLabel: 'Back',
-    hint: 'Stand in the room facing your main wall (mirror or focal wall).',
+    title: 'Front Facing',
+    shortLabel: 'Front',
+    hint: '1st photo: Face the main wall straight ahead of you.',
     stepNumber: 1,
   },
-  right: {
-    title: 'Right Wall',
-    shortLabel: 'Right',
-    hint: 'Turn 90° to your right and capture the full floor-to-ceiling wall.',
+  front: {
+    title: 'Back Wall',
+    shortLabel: 'Back',
+    hint: '2nd photo: Turn around 180° and capture the wall behind you.',
     stepNumber: 2,
   },
-  front: {
-    title: 'Front Wall',
-    shortLabel: 'Front',
-    hint: 'Turn 90° again (opposite the main wall) and capture the entrance wall.',
+  left: {
+    title: 'Left Side',
+    shortLabel: 'Left',
+    hint: '3rd photo: Capture the side wall on your left.',
     stepNumber: 3,
   },
-  left: {
-    title: 'Left Wall',
-    shortLabel: 'Left',
-    hint: 'Turn 90° once more to capture the final wall on your left.',
+  right: {
+    title: 'Right Side',
+    shortLabel: 'Right',
+    hint: '4th photo: Capture the side wall on your right.',
     stepNumber: 4,
   },
 };
@@ -55,19 +69,19 @@ export const ROOM_WALL_VIEW_OPTIONS: {
     id: 'front-open',
     label: 'From Front',
     shortLabel: 'Front',
-    description: 'Front wall open looking into Back, Left & Right walls',
+    description: 'Back wall open looking straight at Front Facing, Left & Right walls',
   },
   {
     id: 'back-left',
-    label: 'Back + Left',
-    shortLabel: 'Back+L',
-    description: '2-wall cutaway showing Back and Left walls',
+    label: 'Front + Left',
+    shortLabel: 'Front+L',
+    description: '2-wall cutaway showing Front Facing and Left Side walls',
   },
   {
     id: 'back-right',
-    label: 'Back + Right',
-    shortLabel: 'Back+R',
-    description: '2-wall cutaway showing Back and Right walls',
+    label: 'Front + Right',
+    shortLabel: 'Front+R',
+    description: '2-wall cutaway showing Front Facing and Right Side walls',
   },
 ];
 
@@ -117,47 +131,189 @@ export function rotateWallSlotsClockwise<T>(
 }
 
 /**
- * Estimates realistic metric room width and depth directly from the 4 wall photos'
- * visual aspect ratios and a sensible default ceiling height, requiring zero manual typing.
+ * Photogrammetric room dimension estimator (Height, Width, and Depth).
+ * Preserves true non-square rectangular room proportions directly from each wall photo's
+ * unstretched pinhole aspect ratio `(uSpan / vSpan) * imgAspect`, vertical distance framing
+ * (`vSpan`), and user-adjustable perspective depth dots (`depthQuad`).
+ * Never forces narrow rooms or corridors into artificial squares.
  */
 export function estimateFourWallDimensions(
   aspects: Partial<Record<RoomWallSlotId, number>>,
-  defaultCeilingCm = 274
+  defaultCeilingCm = 274,
+  quads?: Partial<Record<RoomWallSlotId, WallCornerQuad | null>>
 ): { roomWidthM: number; roomDepthM: number; ceilingHeightCm: number } {
-  const ceilingHeightCm = Math.max(220, Math.min(420, Math.round(defaultCeilingCm)));
-  const ceilingM = ceilingHeightCm / 100;
-
   const sanitizeAspect = (v: number | undefined): number | null => {
     if (typeof v !== 'number' || !Number.isFinite(v) || v <= 0.25) return null;
-    return Math.max(0.65, Math.min(2.6, v));
+    return Math.max(0.45, Math.min(2.6, v));
   };
 
+  const quadMetrics = (slot: RoomWallSlotId) => {
+    const rawAspect = sanitizeAspect(aspects[slot]);
+    const q = quads?.[slot] ?? null;
+    if (rawAspect === null && !q) return null;
+
+    const imgAspect = rawAspect ?? 1.33;
+    const isPortrait = imgAspect < 0.95;
+
+    // Smartphone main-camera vertical half-FOV tangent: portrait ~72 deg VFOV, landscape ~56 deg VFOV
+    const tanHalfVFov = isPortrait ? Math.tan((36 * Math.PI) / 180) : Math.tan((28 * Math.PI) / 180);
+
+    const uSpan = q
+      ? Math.max(0.18, Math.min(0.99, 0.5 * ((q.tr.u - q.tl.u) + (q.br.u - q.bl.u))))
+      : 0.84;
+    const vSpan = q
+      ? Math.max(0.24, Math.min(0.99, 0.5 * ((q.bl.v - q.tl.v) + (q.br.v - q.tr.v))))
+      : 0.8;
+
+    // Perspective vertical convergence (mild upward taper implies taller ceiling / wide lens)
+    const topW = q ? Math.max(0.14, q.tr.u - q.tl.u) : uSpan;
+    const botW = q ? Math.max(0.14, q.br.u - q.bl.u) : uSpan;
+    const taper = Math.abs(botW - topW) / Math.max(0.2, uSpan);
+
+    // Exact unstretched pinhole wall width/height ratio: (W_px / H_px) = (uSpan / vSpan) * imgAspect
+    const rawWallAspect = Math.max(0.42, Math.min(3.2, (uSpan / vSpan) * imgAspect));
+
+    // Smooth measure of whether the wall approaches or runs off the photo's left/right lens border
+    const cropFactor = Math.max(0, Math.min(1, (uSpan - 0.72) / 0.16));
+
+    // Base perpendicular room span / ceilingHeight estimated from how much vertical frame the far wall fills
+    const basePerpRatio = Math.max(0.55, Math.min(2.4, 0.56 / (vSpan * tanHalfVFov)));
+
+    // User-adjustable Cyan Depth Dots scale factor relative to the wall's neutral default depth rays
+    let depthDotScale = 1.0;
+    if (q && q.depthQuad) {
+      const neutralExp = computeDepthExpansionFromQuad({
+        ...q,
+        depthQuad: computeDefaultDepthQuad(q),
+      });
+      const actualExp = computeDepthExpansionFromQuad(q);
+      depthDotScale = Math.max(0.45, Math.min(2.35, actualExp / Math.max(0.85, neutralExp)));
+    }
+
+    return {
+      imgAspect,
+      isPortrait,
+      tanHalfVFov,
+      uSpan,
+      vSpan,
+      taper,
+      rawWallAspect,
+      cropFactor,
+      basePerpRatio,
+      depthDotScale,
+    };
+  };
+
+  const mBack = quadMetrics('back');
+  const mFront = quadMetrics('front');
+  const mLeft = quadMetrics('left');
+  const mRight = quadMetrics('right');
+  const allMetrics = [mBack, mFront, mLeft, mRight].filter(
+    (m): m is NonNullable<typeof m> => m !== null
+  );
+
+  const hasAnyQuad = Boolean(
+    quads && (quads.back || quads.front || quads.left || quads.right)
+  );
+
+  // 1. Calculate Room Ceiling Height (cm) from vertical wall framing & perspective (orientation-neutral)
+  let ceilingHeightCm = Math.max(220, Math.min(420, Math.round(defaultCeilingCm)));
+  if (hasAnyQuad && allMetrics.length > 0) {
+    const avgVSpan = allMetrics.reduce((s, m) => s + m.vSpan, 0) / allMetrics.length;
+    const avgTaper = allMetrics.reduce((s, m) => s + m.taper, 0) / allMetrics.length;
+
+    const estimatedM =
+      2.58 +
+      Math.max(0, avgVSpan - 0.54) * 0.65 +
+      Math.min(0.14, avgTaper) * 1.15;
+    ceilingHeightCm = Math.max(245, Math.min(355, Math.round(estimatedM * 100)));
+  }
+
+  const ceilingM = ceilingHeightCm / 100;
+
+  // 2. Calculate True Non-Square Room Width (Front/Back wall span) & Depth (Left/Right wall span)
+  const fbMetrics = [mBack, mFront].filter((m): m is NonNullable<typeof m> => m !== null);
+  const lrMetrics = [mLeft, mRight].filter((m): m is NonNullable<typeof m> => m !== null);
+
+  const clampRoomM = (m: number) => Number(Math.max(1.5, Math.min(10.5, m)).toFixed(2));
+
+  if (hasAnyQuad) {
+    const avg = (list: typeof allMetrics, fn: (m: (typeof allMetrics)[number]) => number, fallback: number) =>
+      list.length > 0 ? list.reduce((s, m) => s + fn(m), 0) / list.length : fallback;
+
+    const fbDirect = avg(fbMetrics, (m) => m.rawWallAspect, 1.2);
+    const lrDirect = avg(lrMetrics, (m) => m.rawWallAspect, 1.2);
+
+    const lrBasePerp = avg(lrMetrics, (m) => m.basePerpRatio, fbDirect);
+    const fbBasePerp = avg(fbMetrics, (m) => m.basePerpRatio, lrDirect);
+
+    // Trust focal-length-invariant direct wall aspect (up to 96%) whenever both room corners are
+    // clearly framed inside the photo; smoothly blend perpendicular perspective distance only when
+    // the wall is edge-cropped or physically clipped by the camera's horizontal FOV in narrow spaces.
+    const calcDirectWeight = (
+      primary: typeof allMetrics,
+      opposite: typeof allMetrics,
+      oppBasePerp: number
+    ) => {
+      const avgCrop = avg(primary, (m) => m.cropFactor, 0);
+      const avgUSpan = avg(primary, (m) => m.uSpan, 0.75);
+      const avgTanHFov = avg(primary, (m) => m.tanHalfVFov * m.imgAspect, 0.54);
+      const oppDirect = avg(opposite, (m) => m.rawWallAspect, 1.2);
+
+      const maxVisibleSpanRatio = 1.65 * oppDirect * avgTanHFov;
+      const hfovShortfall =
+        avgUSpan > 0.64 && oppBasePerp > maxVisibleSpanRatio * 1.08
+          ? Math.min(1, (oppBasePerp - maxVisibleSpanRatio) / Math.max(0.4, oppBasePerp))
+          : 0;
+
+      const effectiveClip = Math.min(1, Math.max(avgCrop, hfovShortfall * 1.35));
+      return 0.96 - effectiveClip * 0.5;
+    };
+
+    const wDirectWeight = calcDirectWeight(fbMetrics, lrMetrics, lrBasePerp);
+    const dDirectWeight = calcDirectWeight(lrMetrics, fbMetrics, fbBasePerp);
+
+    const baseWRatio = fbDirect * wDirectWeight + lrBasePerp * (1 - wDirectWeight);
+    const baseDRatio = lrDirect * dDirectWeight + fbBasePerp * (1 - dDirectWeight);
+
+    // Apply orthogonal Cyan Depth Dot scaling:
+    // - Dragging Front/Back depth dots scales Room Depth (D) without stretching Width (W).
+    // - Dragging Left/Right depth dots scales Room Width (W) without stretching Depth (D).
+    const fbDepthScale = avg(fbMetrics, (m) => m.depthDotScale, 1.0);
+    const lrDepthScale = avg(lrMetrics, (m) => m.depthDotScale, 1.0);
+
+    const rawW = ceilingM * baseWRatio * lrDepthScale;
+    const rawD = ceilingM * baseDRatio * fbDepthScale;
+
+    return {
+      roomWidthM: clampRoomM(rawW),
+      roomDepthM: clampRoomM(rawD),
+      ceilingHeightCm,
+    };
+  }
+
+  // Legacy aspect-only fallback (when called without CV corner quads)
   const wCandidates = [sanitizeAspect(aspects.back), sanitizeAspect(aspects.front)].filter(
     (v): v is number => v !== null
   );
   const dCandidates = [sanitizeAspect(aspects.left), sanitizeAspect(aspects.right)].filter(
     (v): v is number => v !== null
   );
-
-  // Typical indoor wall photos show ~75–92% of the full wall width in a standard smartphone lens
-  const spanScale = 1.24;
   const avgWAspect =
     wCandidates.length > 0
       ? wCandidates.reduce((s, a) => s + a, 0) / wCandidates.length
-      : 1.5;
+      : 1.35;
   const avgDAspect =
     dCandidates.length > 0
       ? dCandidates.reduce((s, a) => s + a, 0) / dCandidates.length
       : avgWAspect * 0.94;
 
-  const rawW = ceilingM * avgWAspect * spanScale;
-  const rawD = ceilingM * avgDAspect * spanScale;
-
-  const clampDim = (m: number) => Number(Math.max(3.0, Math.min(8.5, m)).toFixed(2));
+  const rawW = ceilingM * avgWAspect;
+  const rawD = ceilingM * avgDAspect;
 
   return {
-    roomWidthM: clampDim(rawW),
-    roomDepthM: clampDim(rawD),
+    roomWidthM: clampRoomM(rawW),
+    roomDepthM: clampRoomM(rawD),
     ceilingHeightCm,
   };
 }
@@ -180,12 +336,10 @@ export interface WallPixelAnalysisResult {
 }
 
 /**
- * Pure, deterministic pixel-level architectural CAD wireframe extractor.
- * Converts a wall photo's RGBA pixel buffer into:
- * 1. Crisp black-on-white architectural ink linework (preserving vertical/horizontal wall lines,
- *    doors, windows, mirrors, slats, and furniture contours).
- * 2. High-contrast dark-navy cyan/violet blueprint linework.
- * 3. Dominant wall/floor/ceiling colors and floor-anchored obstacle silhouettes.
+ * Pure, deterministic ultra-fine 1-pixel architectural CAD wireframe extractor.
+ * Uses Canny-style Non-Maximum Suppression (NMS) + Dual-Threshold Hysteresis so every
+ * wall slat, potted leaf, furniture contour, window mullion, and wall lettering renders as
+ * a razor-thin 1px drafting-pen line rather than thick blocky Sobel bands.
  */
 export function analyzeWallPixelsForWireframe(
   rgba: Uint8ClampedArray,
@@ -211,9 +365,10 @@ export function analyzeWallPixelsForWireframe(
 
   for (let y = 0; y < height; y++) {
     const yn = y / Math.max(1, height - 1);
+    const row = y * width;
     for (let x = 0; x < width; x++) {
-      const idx = y * width + x;
-      const o = idx * 4;
+      const idx = row + x;
+      const o = idx << 2;
       const r = rgba[o];
       const g = rgba[o + 1];
       const b = rgba[o + 2];
@@ -238,83 +393,163 @@ export function analyzeWallPixelsForWireframe(
     }
   }
 
-  // Light 3x3 box blur on luminance to suppress camera sensor noise while keeping clean architectural lines
+  // Detail-preserving light 3x3 Gaussian (center weight 6/14) to remove sensor grain while keeping 1px micro-details crisp
   const smooth = new Float32Array(total);
   for (let y = 0; y < height; y++) {
-    const y0 = Math.max(0, y - 1);
-    const y1 = Math.min(height - 1, y + 1);
+    const y0 = y > 0 ? y - 1 : 0;
+    const y1 = y + 1 < height ? y + 1 : height - 1;
+    const r0 = y0 * width;
+    const rc = y * width;
+    const r1 = y1 * width;
     for (let x = 0; x < width; x++) {
-      const x0 = Math.max(0, x - 1);
-      const x1 = Math.min(width - 1, x + 1);
-      const sum =
-        luma[y0 * width + x0] +
-        luma[y0 * width + x] +
-        luma[y0 * width + x1] +
-        luma[y * width + x0] +
-        luma[y * width + x] * 2 +
-        luma[y * width + x1] +
-        luma[y1 * width + x0] +
-        luma[y1 * width + x] +
-        luma[y1 * width + x1];
-      smooth[y * width + x] = sum / 10;
+      const x0 = x > 0 ? x - 1 : 0;
+      const x1 = x + 1 < width ? x + 1 : width - 1;
+      smooth[rc + x] =
+        (luma[r0 + x0] * 0.5 +
+          luma[r0 + x] +
+          luma[r0 + x1] * 0.5 +
+          luma[rc + x0] +
+          luma[rc + x] * 6 +
+          luma[rc + x1] +
+          luma[r1 + x0] * 0.5 +
+          luma[r1 + x] +
+          luma[r1 + x1] * 0.5) /
+        12;
     }
   }
 
-  // Sobel gradient magnitudes + adaptive edge strength
+  // Sobel gradients (Gx, Gy) + magnitude for 1px Non-Maximum Suppression
+  const gxArr = new Float32Array(total);
+  const gyArr = new Float32Array(total);
   const mag = new Float32Array(total);
   let magSum = 0;
+
   for (let y = 1; y < height - 1; y++) {
+    const r0 = (y - 1) * width;
+    const rc = y * width;
+    const r1 = (y + 1) * width;
     for (let x = 1; x < width - 1; x++) {
-      const tl = smooth[(y - 1) * width + (x - 1)];
-      const tc = smooth[(y - 1) * width + x];
-      const tr = smooth[(y - 1) * width + (x + 1)];
-      const ml = smooth[y * width + (x - 1)];
-      const mr = smooth[y * width + (x + 1)];
-      const bl = smooth[(y + 1) * width + (x - 1)];
-      const bc = smooth[(y + 1) * width + x];
-      const br = smooth[(y + 1) * width + (x + 1)];
+      const tl = smooth[r0 + x - 1];
+      const tc = smooth[r0 + x];
+      const tr = smooth[r0 + x + 1];
+      const ml = smooth[rc + x - 1];
+      const mr = smooth[rc + x + 1];
+      const bl = smooth[r1 + x - 1];
+      const bc = smooth[r1 + x];
+      const br = smooth[r1 + x + 1];
 
       const gx = -tl + tr - 2 * ml + 2 * mr - bl + br;
       const gy = -tl - 2 * tc - tr + bl + 2 * bc + br;
-      const m = Math.hypot(gx, gy);
-      mag[y * width + x] = m;
+      const m = Math.sqrt(gx * gx + gy * gy);
+      const idx = rc + x;
+      gxArr[idx] = gx;
+      gyArr[idx] = gy;
+      mag[idx] = m;
       magSum += m;
     }
   }
 
   const meanMag = magSum / Math.max(1, total);
-  const lowThresh = Math.max(18, meanMag * 0.85);
-  const highThresh = Math.max(68, meanMag * 3.1);
+  // Adaptive thresholds tuned for fine architectural detail (slats, foliage, lettering, trim)
+  const lowThresh = Math.max(10, meanMag * 0.55);
+  const midThresh = Math.max(22, meanMag * 1.18);
+  const highThresh = Math.max(46, meanMag * 2.35);
 
-  const cadPixels = new Uint8ClampedArray(total * 4);
-  const blueprintPixels = new Uint8ClampedArray(total * 4);
+  // Canny Non-Maximum Suppression (NMS): thin every edge ridge to strictly 1 pixel wide!
+  const nms = new Float32Array(total);
+  const strongMask = new Uint8Array(total);
 
-  for (let y = 0; y < height; y++) {
-    for (let x = 0; x < width; x++) {
-      const idx = y * width + x;
-      const o = idx * 4;
+  for (let y = 1; y < height - 1; y++) {
+    const rc = y * width;
+    for (let x = 1; x < width - 1; x++) {
+      const idx = rc + x;
       const m = mag[idx];
+      if (m < lowThresh) continue;
 
-      // Soft architectural shading + crisp ink strokes on white drafting paper
-      let edgeStrength = 0;
-      if (m > lowThresh) {
-        edgeStrength = Math.min(1, (m - lowThresh) / Math.max(1, highThresh - lowThresh));
-        // Boost strong architectural creases cleanly
-        edgeStrength = Math.pow(edgeStrength, 0.78);
+      const gx = gxArr[idx];
+      const gy = gyArr[idx];
+      const ax = gx < 0 ? -gx : gx;
+      const ay = gy < 0 ? -gy : gy;
+
+      let m1 = 0;
+      let m2 = 0;
+      // Fast 4-sector gradient direction quantization (tan 22.5° ≈ 0.4142, tan 67.5° ≈ 2.4142)
+      if (ax > ay * 2.4142) {
+        // Horizontal gradient (vertical edge) -> compare left & right
+        m1 = mag[idx - 1];
+        m2 = mag[idx + 1];
+      } else if (ay > ax * 2.4142) {
+        // Vertical gradient (horizontal edge) -> compare top & bottom
+        m1 = mag[idx - width];
+        m2 = mag[idx + width];
+      } else if ((gx > 0 && gy > 0) || (gx < 0 && gy < 0)) {
+        // 45° diagonal
+        m1 = mag[idx - width - 1];
+        m2 = mag[idx + width + 1];
+      } else {
+        // 135° diagonal
+        m1 = mag[idx - width + 1];
+        m2 = mag[idx + width - 1];
       }
 
-      // Subtle light architectural tone hint (5% of original luminance) so depth reads naturally
-      const paperTone = 247 + Math.round(((smooth[idx] / 255) - 0.5) * 14);
-      const inkVal = Math.round(paperTone * (1 - edgeStrength) + 22 * edgeStrength);
+      if (m >= m1 && m >= m2) {
+        nms[idx] = m;
+        if (m >= midThresh) {
+          strongMask[idx] = 1;
+        }
+      }
+    }
+  }
+
+  // Hysteresis + Fine Pen Ink Rendering (0.15mm drafting-pen linework on crisp white / deep blueprint)
+  const cadPixels = new Uint8ClampedArray(total * 4);
+  const blueprintPixels = new Uint8ClampedArray(total * 4);
+  const invSpan = 1 / Math.max(1, highThresh - lowThresh);
+
+  for (let y = 0; y < height; y++) {
+    const rc = y * width;
+    const interiorY = y > 0 && y < height - 1;
+    for (let x = 0; x < width; x++) {
+      const idx = rc + x;
+      const o = idx << 2;
+      const m = nms[idx];
+
+      let edgeStrength = 0;
+      if (m >= midThresh) {
+        // Primary crisp 1px architectural line
+        const t = Math.min(1, (m - lowThresh) * invSpan);
+        edgeStrength = 0.42 + 0.58 * Math.pow(t, 0.7);
+      } else if (m >= lowThresh && interiorY && x > 0 && x < width - 1) {
+        // Hysteresis: keep delicate hairline detail if 8-connected to a strong edge
+        const linked =
+          strongMask[idx - 1] ||
+          strongMask[idx + 1] ||
+          strongMask[idx - width] ||
+          strongMask[idx + width] ||
+          strongMask[idx - width - 1] ||
+          strongMask[idx - width + 1] ||
+          strongMask[idx + width - 1] ||
+          strongMask[idx + width + 1];
+        if (linked) {
+          edgeStrength = 0.34 + 0.32 * Math.min(1, (m - lowThresh) / Math.max(1, midThresh - lowThresh));
+        } else {
+          // Very faint micro-detail whisper for ultra-fine textures (plant leaves, sofa weave, wall lettering)
+          edgeStrength = 0.16 * Math.min(1, (m - lowThresh) / Math.max(1, midThresh - lowThresh));
+        }
+      }
+
+      // Ultra-clean drafting paper (#fbfcfd) with subtle 4% ambient luminance shading so room form reads naturally
+      const paperTone = 250 + Math.round(((smooth[idx] / 255) - 0.5) * 10);
+      const inkVal = Math.round(paperTone * (1 - edgeStrength) + 18 * edgeStrength);
       cadPixels[o] = inkVal;
-      cadPixels[o + 1] = Math.min(255, inkVal + (edgeStrength > 0.25 ? 2 : 0));
-      cadPixels[o + 2] = Math.min(255, inkVal + (edgeStrength > 0.25 ? 8 : 2));
+      cadPixels[o + 1] = inkVal + (edgeStrength > 0.2 ? 2 : 0);
+      cadPixels[o + 2] = Math.min(255, inkVal + (edgeStrength > 0.2 ? 7 : 2));
       cadPixels[o + 3] = 255;
 
-      // Blueprint mode: deep midnight slate (#0c1324) with luminous cyan/violet CAD lines
-      const bpR = Math.round(12 * (1 - edgeStrength) + 125 * edgeStrength);
-      const bpG = Math.round(19 * (1 - edgeStrength) + 211 * edgeStrength);
-      const bpB = Math.round(36 * (1 - edgeStrength) + 252 * edgeStrength);
+      // Blueprint mode: deep midnight navy (#091020) with razor-sharp luminous cyan ink lines
+      const bpR = Math.round(9 * (1 - edgeStrength) + 112 * edgeStrength);
+      const bpG = Math.round(16 * (1 - edgeStrength) + 216 * edgeStrength);
+      const bpB = Math.round(32 * (1 - edgeStrength) + 255 * edgeStrength);
       blueprintPixels[o] = bpR;
       blueprintPixels[o + 1] = bpG;
       blueprintPixels[o + 2] = bpB;
@@ -323,7 +558,6 @@ export function analyzeWallPixelsForWireframe(
   }
 
   // Detect major floor-anchored foreground volumes along the lower 45% of the wall
-  // by finding contiguous column spans with elevated edge density + color contrast vs upper wall
   const avgWallR = wallCount > 0 ? wallR / wallCount : 220;
   const avgWallG = wallCount > 0 ? wallG / wallCount : 220;
   const avgWallB = wallCount > 0 ? wallB / wallCount : 220;
@@ -346,13 +580,13 @@ export function analyzeWallPixelsForWireframe(
       let rowSamples = 0;
       for (let x = xStart; x < xEnd; x += 2) {
         const idx = y * width + x;
-        const o = idx * 4;
+        const o = idx << 2;
         const colorDiff =
           (Math.abs(rgba[o] - avgWallR) +
             Math.abs(rgba[o + 1] - avgWallG) +
             Math.abs(rgba[o + 2] - avgWallB)) /
           3;
-        const edgeHit = mag[idx] > lowThresh * 1.15 ? 1 : 0;
+        const edgeHit = mag[idx] > midThresh ? 1 : 0;
         const contrastHit = colorDiff > 34 ? 1 : 0;
         if (edgeHit || contrastHit) {
           rowHits++;
@@ -370,7 +604,6 @@ export function analyzeWallPixelsForWireframe(
     binTopRatio[b] = Math.max(0.18, Math.min(0.68, (floorEndY - highestActiveY) / Math.max(1, height)));
   }
 
-  // Group contiguous active bins into clean discrete furniture/obstacle blocks (max 2 per wall so room stays uncluttered)
   const detectedObstacles: WallDetectedObstacle[] = [];
   let runStart = -1;
   for (let b = 0; b <= numBins; b++) {
@@ -379,7 +612,6 @@ export function analyzeWallPixelsForWireframe(
       runStart = b;
     } else if (!isHit && runStart !== -1) {
       const spanBins = b - runStart;
-      // Ignore tiny speckles (< 2 bins) or full-wall shadows (> 16 bins)
       if (spanBins >= 2 && spanBins <= 15) {
         let peakH = 0.26;
         for (let k = runStart; k < b; k++) {
@@ -438,21 +670,75 @@ function loadImageElement(src: string): Promise<HTMLImageElement> {
   });
 }
 
-async function processSingleWallPhoto(
-  slot: RoomWallSlotId,
+function encodeRgbaToJpegDataUrl(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  quality = 0.9
+): string {
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    throw new Error('2D canvas unavailable for room texture encoding.');
+  }
+  const imgData = ctx.createImageData(width, height);
+  imgData.data.set(rgba);
+  ctx.putImageData(imgData, 0, 0);
+  return canvas.toDataURL('image/jpeg', quality);
+}
+
+/**
+ * Runs fast browser-side CV corner detection directly on a captured/uploaded photo data URL
+ * and returns both the detected corner quad and the photo's natural aspect ratio so the UI
+ * can display pre-processing alignment quality and live estimated room dimensions.
+ */
+export async function detectCornerQuadAndAspectFromDataUrl(
   dataUrl: string
-): Promise<{
-  captured: CapturedWallImage;
-  floorHex: string;
-  ceilingHex: string;
-}> {
+): Promise<{ quad: WallCornerQuad; aspectRatio: number }> {
+  const img = await loadImageElement(dataUrl);
+  const naturalW = img.naturalWidth || 640;
+  const naturalH = img.naturalHeight || 480;
+  const aspectRatio = naturalW / Math.max(1, naturalH);
+  const maxDim = 256;
+  const scale = Math.min(1, maxDim / Math.max(naturalW, naturalH));
+  const cw = Math.max(48, Math.round(naturalW * scale));
+  const ch = Math.max(36, Math.round(naturalH * scale));
+
+  const canvas = document.createElement('canvas');
+  canvas.width = cw;
+  canvas.height = ch;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    throw new Error('2D canvas unavailable for corner detection.');
+  }
+  ctx.drawImage(img, 0, 0, cw, ch);
+  const rgba = ctx.getImageData(0, 0, cw, ch).data;
+  return { quad: detectWallCornerQuad(rgba, cw, ch), aspectRatio };
+}
+
+/**
+ * Runs fast browser-side CV corner detection directly on a captured/uploaded photo data URL
+ * so the Room Capture UI can display and let the user fine-tune the 4 corner anchor pins.
+ */
+export async function detectCornerQuadFromDataUrl(dataUrl: string): Promise<WallCornerQuad> {
+  const { quad } = await detectCornerQuadAndAspectFromDataUrl(dataUrl);
+  return quad;
+}
+
+async function loadWallSourceBuffer(
+  slot: RoomWallSlotId,
+  dataUrl: string,
+  orientation?: WallCaptureOrientation | null
+): Promise<{ source: WallSourceBuffer; aspectRatio: number }> {
   const img = await loadImageElement(dataUrl);
   const naturalW = img.naturalWidth || 640;
   const naturalH = img.naturalHeight || 480;
   const aspectRatio = naturalW / Math.max(1, naturalH);
 
-  // Downsample cleanly to crisp architectural texture size (max 640px) for instant <150ms processing
-  const maxDim = 640;
+  // High-detail working resolution (max 1024px) to preserve fine room geometry, slats, foliage & lettering
+  const maxDim = 1024;
   const scale = Math.min(1, maxDim / Math.max(naturalW, naturalH));
   const cw = Math.max(160, Math.round(naturalW * scale));
   const ch = Math.max(120, Math.round(naturalH * scale));
@@ -462,86 +748,168 @@ async function processSingleWallPhoto(
   srcCanvas.height = ch;
   const srcCtx = srcCanvas.getContext('2d');
   if (!srcCtx) {
-    throw new Error('2D canvas unavailable for wall wireframe extraction.');
+    throw new Error('2D canvas unavailable for wall image extraction.');
   }
   srcCtx.drawImage(img, 0, 0, cw, ch);
   const srcImageData = srcCtx.getImageData(0, 0, cw, ch);
 
-  const analysis = analyzeWallPixelsForWireframe(srcImageData.data, cw, ch, slot);
-
-  // Render CAD wireframe data URL
-  const cadCanvas = document.createElement('canvas');
-  cadCanvas.width = cw;
-  cadCanvas.height = ch;
-  const cadCtx = cadCanvas.getContext('2d')!;
-  const cadImgData = cadCtx.createImageData(cw, ch);
-  cadImgData.data.set(analysis.cadPixels);
-  cadCtx.putImageData(cadImgData, 0, 0);
-  const cadWireframeDataUrl = cadCanvas.toDataURL('image/jpeg', 0.88);
-
-  // Render Blueprint wireframe data URL
-  const bpCanvas = document.createElement('canvas');
-  bpCanvas.width = cw;
-  bpCanvas.height = ch;
-  const bpCtx = bpCanvas.getContext('2d')!;
-  const bpImgData = bpCtx.createImageData(cw, ch);
-  bpImgData.data.set(analysis.blueprintPixels);
-  bpCtx.putImageData(bpImgData, 0, 0);
-  const blueprintDataUrl = bpCanvas.toDataURL('image/jpeg', 0.88);
-
-  // Normalized compressed source photo for Photo 3D mode
-  const normalizedSourceUrl = srcCanvas.toDataURL('image/jpeg', 0.86);
-
   return {
-    captured: {
+    source: {
       slot,
-      sourceDataUrl: normalizedSourceUrl,
-      cadWireframeDataUrl,
-      blueprintDataUrl,
-      aspectRatio: Number(aspectRatio.toFixed(3)),
-      dominantHex: analysis.dominantWallHex,
-      detectedObstacles: analysis.detectedObstacles,
+      rgba: srcImageData.data,
+      width: cw,
+      height: ch,
+      orientation: orientation ?? undefined,
     },
-    floorHex: analysis.floorBandHex,
-    ceilingHex: analysis.ceilingBandHex,
+    aspectRatio,
   };
 }
 
+export interface BuildFourWallOptions {
+  orientations?: Partial<Record<RoomWallSlotId, WallCaptureOrientation | null>>;
+  cornerQuads?: Partial<Record<RoomWallSlotId, WallCornerQuad | null>>;
+  lensFovDegOverride?: number;
+}
+
 /**
- * Builds a complete, lightweight 4-wall architectural wireframe RoomReplicaScene
- * directly from the 4 wall photos with zero manual dimension input required.
+ * Builds a high-detail, seamless 6-face 3D room replica directly from 4 wall photos:
+ * 1. Detects (or uses user-refined) 4 corner points `(tl, tr, br, bl)` per photo via CV.
+ * 2. Applies exact 3x3 DLT projective homography warping at high detail (896x592) to rectify
+ *    tilted perspectives and strip adjacent side-wall bleed.
+ * 3. Merges all 4 walls continuously across all 4 corners (global WB equalization, cross-corner
+ *    vertical horizon shift alignment, and Poisson-style boundary RGB gradient equalization).
+ * 4. Projects continuous 3D Floor & Ceiling planes (480x480) from the outer regions of all 4 photos.
+ * 5. Extracts ultra-fine 1-pixel Canny-NMS architectural wireframe & blueprint linework.
  */
 export async function buildFourWallRoomReplica(
   rawWallPhotos: Record<RoomWallSlotId, string | null>,
-  defaultCeilingCm = 274
+  defaultCeilingCm = 274,
+  options?: BuildFourWallOptions
 ): Promise<RoomReplicaScene> {
+  const sourceBuffers: Partial<Record<RoomWallSlotId, WallSourceBuffer>> = {};
+  const aspects: Partial<Record<RoomWallSlotId, number>> = {};
+  let capturedCount = 0;
+
+  for (const slot of WALL_SLOT_ORDER) {
+    const raw = rawWallPhotos[slot];
+    if (!raw) continue;
+    const loaded = await loadWallSourceBuffer(slot, raw, options?.orientations?.[slot]);
+    sourceBuffers[slot] = loaded.source;
+    aspects[slot] = loaded.aspectRatio;
+    capturedCount++;
+  }
+
+  const baseLensFov = estimateDefaultLensFovDeg(sourceBuffers);
+  const effectiveLensFov = options?.lensFovDegOverride ?? baseLensFov;
+  const fovScale =
+    options?.lensFovDegOverride !== undefined
+      ? Math.max(0.8, Math.min(1.18, 1 + (baseLensFov - options.lensFovDegOverride) * 0.008))
+      : 1.0;
+
+  // 1. Resolve CV Corner + Depth Quads for all 4 walls
+  const resolvedQuads = {} as Record<RoomWallSlotId, WallCornerQuad>;
+  let confSum = 0;
+
+  for (const slot of WALL_SLOT_ORDER) {
+    const src = sourceBuffers[slot];
+    if (!src) continue;
+    const baseQuad =
+      options?.cornerQuads?.[slot] ?? detectWallCornerQuad(src.rgba, src.width, src.height);
+    const activeQuad = Math.abs(fovScale - 1.0) > 0.005 ? scaleCornerQuad(baseQuad, fovScale) : baseQuad;
+    resolvedQuads[slot] = activeQuad;
+    confSum += activeQuad.confidence;
+  }
+
+  // 2. Photogrammetric calculation of true non-square room Width, Depth, and Ceiling Height
+  const dims = estimateFourWallDimensions(aspects, defaultCeilingCm, resolvedQuads);
+  const ceilingM = dims.ceilingHeightCm / 100;
+
+  // Compute exact 1:1 aspect-matched texture width for Front/Back vs Left/Right walls (ZERO horizontal stretch!)
+  const wallOutH = 608;
+  const align4 = (n: number) => Math.max(352, Math.min(1152, Math.round(n / 4) * 4));
+  const fbOutW = align4(wallOutH * (dims.roomWidthM / ceilingM));
+  const lrOutW = align4(wallOutH * (dims.roomDepthM / ceilingM));
+  const wallWidths: Record<RoomWallSlotId, number> = {
+    back: fbOutW,
+    front: fbOutW,
+    left: lrOutW,
+    right: lrOutW,
+  };
+
+  // 3. Exact Projective Homography Warp per wall at its true calculated aspect resolution
+  const warpedWalls = {} as Record<RoomWallSlotId, Uint8ClampedArray>;
+  for (const slot of WALL_SLOT_ORDER) {
+    const src = sourceBuffers[slot];
+    const sw = wallWidths[slot];
+    if (!src) {
+      warpedWalls[slot] = new Uint8ClampedArray(sw * wallOutH * 4).fill(238);
+      continue;
+    }
+    warpedWalls[slot] = warpWallWithHomography(
+      src.rgba,
+      src.width,
+      src.height,
+      resolvedQuads[slot],
+      sw,
+      wallOutH
+    );
+  }
+
+  // 4. Seamless 4-Corner Wall Merge across variable-width rectangular walls (matching height wallOutH)
+  const merged = mergeFourWarpedWallsSeamlessly(warpedWalls, wallWidths, wallOutH);
+
   const walls: Record<RoomWallSlotId, CapturedWallImage | null> = {
     back: null,
     right: null,
     front: null,
     left: null,
   };
-  const aspects: Partial<Record<RoomWallSlotId, number>> = {};
-  const floorHexes: string[] = [];
   const ceilingHexes: string[] = [];
-  let capturedCount = 0;
 
   for (const slot of WALL_SLOT_ORDER) {
-    const raw = rawWallPhotos[slot];
-    if (!raw) continue;
-    const processed = await processSingleWallPhoto(slot, raw);
-    walls[slot] = processed.captured;
-    aspects[slot] = processed.captured.aspectRatio;
-    floorHexes.push(processed.floorHex);
-    ceilingHexes.push(processed.ceilingHex);
-    capturedCount++;
+    const sw = wallWidths[slot];
+    const wallRgba = merged.walls[slot];
+    const analysis = analyzeWallPixelsForWireframe(wallRgba, sw, wallOutH, slot);
+
+    const sourceDataUrl = encodeRgbaToJpegDataUrl(wallRgba, sw, wallOutH, 0.9);
+    const cadWireframeDataUrl = encodeRgbaToJpegDataUrl(
+      analysis.cadPixels,
+      sw,
+      wallOutH,
+      0.92
+    );
+    const blueprintDataUrl = encodeRgbaToJpegDataUrl(
+      analysis.blueprintPixels,
+      sw,
+      wallOutH,
+      0.92
+    );
+
+    walls[slot] = {
+      slot,
+      sourceDataUrl,
+      cadWireframeDataUrl,
+      blueprintDataUrl,
+      aspectRatio: Number((sw / wallOutH).toFixed(3)),
+      dominantHex: analysis.dominantWallHex,
+      // Do not judge or guess floor obstacles — keep floor completely clean and unobstructed
+      detectedObstacles: [],
+      orientation: options?.orientations?.[slot] ?? undefined,
+      cornerQuad: resolvedQuads[slot],
+    };
+    ceilingHexes.push(analysis.ceilingBandHex);
   }
 
-  const dims = estimateFourWallDimensions(aspects, defaultCeilingCm);
-  const floorColorHex = floorHexes[0] ?? '#d8d2c6';
-  const ceilingColorHex = ceilingHexes[0] ?? '#f5f6f8';
+  // Clean neutral architectural floor & soffit ceiling (no distorted floor photo judging!)
+  const floorColorHex = '#d5d8de';
+  const ceilingColorHex = ceilingHexes[0] ?? '#f3f4f6';
   const backWallHex = walls.back?.dominantHex ?? '#e8eaef';
   const leftWallHex = walls.left?.dominantHex ?? backWallHex;
+  const cvAvgConfidence = Math.round((confSum / Math.max(1, capturedCount)) * 100);
+  const compassAligned = WALL_SLOT_ORDER.some(
+    (slot) => typeof options?.orientations?.[slot]?.headingDeg === 'number'
+  );
+  const combinedSeamMatch = merged.seamMatchPct;
 
   const fourWallRoom: FourWallRoomData = {
     walls,
@@ -551,16 +919,21 @@ export async function buildFourWallRoomReplica(
     estimatedCeilingCm: dims.ceilingHeightCm,
     floorColorHex,
     ceilingColorHex,
+    lensFovDeg: Math.round(effectiveLensFov),
+    compassAligned,
+    seamMatchPct: combinedSeamMatch,
+    cvCornerWarped: true,
+    cvAvgConfidence,
   };
 
   return {
-    roomType: `${capturedCount}-Wall Room`,
-    summary: `Reconstructed 3D architectural wireframe from ${capturedCount} captured room walls (${dims.roomWidthM.toFixed(1)}m × ${dims.roomDepthM.toFixed(1)}m).`,
+    roomType: `${capturedCount}-Wall CV Room`,
+    summary: `CV corner-aligned 3D room from ${capturedCount} walls (${dims.roomWidthM.toFixed(1)}m × ${dims.roomDepthM.toFixed(1)}m × ${(dims.ceilingHeightCm / 100).toFixed(2)}m H, ${cvAvgConfidence}% corner lock).`,
     capturedAt: new Date().toISOString(),
     roomWidthM: dims.roomWidthM,
     roomDepthM: dims.roomDepthM,
     ceilingHeightCm: dims.ceilingHeightCm,
-    floorMaterial: 'wood-light',
+    floorMaterial: 'concrete',
     floorColor: floorColorHex,
     wallColor: backWallHex,
     leftWallColor: leftWallHex,
@@ -569,15 +942,12 @@ export async function buildFourWallRoomReplica(
     trimColor: '#e5e7eb',
     lightingMood: 'neutral',
     objects: [],
-    visibleObjectCount: WALL_SLOT_ORDER.reduce(
-      (sum, slot) => sum + (walls[slot]?.detectedObstacles.length ?? 0),
-      0
-    ),
+    visibleObjectCount: 0,
     inferredObjectCount: 0,
-    floorAccuracyPct: capturedCount === 4 ? 94 : 82,
-    ceilingAccuracyPct: capturedCount === 4 ? 92 : 80,
-    overallAccuracyPct: capturedCount === 4 ? 93 : 81,
-    previewDataUrl: walls.back?.cadWireframeDataUrl ?? walls.front?.cadWireframeDataUrl,
+    floorAccuracyPct: combinedSeamMatch,
+    ceilingAccuracyPct: Math.max(82, combinedSeamMatch - 2),
+    overallAccuracyPct: combinedSeamMatch,
+    previewDataUrl: walls.back?.sourceDataUrl ?? walls.front?.sourceDataUrl,
     fourWallRoom,
   };
 }

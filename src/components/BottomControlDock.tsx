@@ -182,7 +182,8 @@ export function BottomControlDock({
   const isSunset = config.lighting === 'sunset-flow';
   const isPulse = config.lighting === 'cyber-pulse';
 
-  const minRoomSizeM = getMinRoomSizeM(config.enforceMinClearance);
+  const minRoomSizeM =
+    config.environment === 'replica' ? 1.5 : getMinRoomSizeM(config.enforceMinClearance);
   const activePoleIndex = Math.max(
     0,
     poles.findIndex((p) => p.id === activePole.id)

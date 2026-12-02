@@ -15,16 +15,14 @@ import {
   Crosshair,
   Gauge,
   ImagePlus,
-  Loader2,
   MoveHorizontal,
   RotateCw,
   ScanLine,
   SlidersHorizontal,
-  Sparkles,
   Undo2,
   X,
 } from 'lucide-react';
-import type { PoleFinishId, RoomReplicaScene } from '../types/pole';
+import type { PoleFinishId } from '../types/pole';
 import {
   calculateARMeasurement,
   clampARMarkers,
@@ -50,14 +48,9 @@ import {
   type SurfaceCalibrationResult,
 } from '../utils/arSurfaceCalibration';
 import {
-  captureBestVideoFrameDataUrl,
   compressImageFileToDataUrl,
   computeObjectCoverCrop,
 } from '../utils/roomReplica';
-import {
-  preloadLocalRoomModels,
-  scanRoomLocallyFromDataUrl,
-} from '../utils/localRoomScanner';
 import type { ARScanPhase } from '../three/arPointCloudMesh';
 import {
   BASE_MOUNTS,
@@ -89,19 +82,11 @@ interface ARMeasurementOverlayProps {
   onChangeFinish: (finish: PoleFinishId) => void;
   onToggleSpin: () => void;
   onAutoSyncRoom: (result: ARMeasurementResult, silent?: boolean) => void;
-  onApplyRoomReplica: (result: ARMeasurementResult, replica: RoomReplicaScene) => void;
   onExit: () => void;
 }
 
 const FINISH_ORDER: PoleFinishId[] = ['chrome', 'stainless', 'powder', 'silicone', 'brass'];
 type DragHandleId = 'ceiling' | 'floor' | 'pole' | `floor-pin-${number}`;
-
-const REPLICA_STAGES = [
-  'Estimating dense 3D room depth map…',
-  'Extracting architectural CAD linework & surfaces…',
-  'Calculating metric 3D object dimensions (W × D × H)…',
-  'Assembling 3D Wireframe Room Replica…',
-];
 
 export function ARMeasurementOverlay({
   videoRef,
@@ -124,7 +109,6 @@ export function ARMeasurementOverlay({
   onChangeFinish,
   onToggleSpin,
   onAutoSyncRoom,
-  onApplyRoomReplica,
   onExit,
 }: ARMeasurementOverlayProps) {
   const overlayRef = useRef<HTMLDivElement | null>(null);
@@ -136,10 +120,7 @@ export function ARMeasurementOverlay({
   const [userAdjustedCeiling, setUserAdjustedCeiling] = useState(false);
   const [userAdjustedFloor, setUserAdjustedFloor] = useState(false);
 
-  // Scene Capture -> 3D Room Replica build state
-  const [isBuildingReplica, setIsBuildingReplica] = useState(false);
-  const [replicaStageIdx, setReplicaStageIdx] = useState(0);
-  const [replicaError, setReplicaError] = useState<string | null>(null);
+  const [photoError, setPhotoError] = useState<string | null>(null);
 
   const [scanAcc, setScanAcc] = useState<RoomScanAccumulator>(() =>
     createRoomScanAccumulator(markers)
@@ -192,11 +173,6 @@ export function ARMeasurementOverlay({
     ]
   );
 
-  // Pre-warm lightweight SegFormer-B0 + Depth Anything V2 Small sequentially on AR entry
-  useEffect(() => {
-    preloadLocalRoomModels();
-  }, []);
-
   // Sync aspect ratio & vertical FOV to viewport orientation on mount & resize
   useEffect(() => {
     const syncViewport = () => {
@@ -222,13 +198,6 @@ export function ARMeasurementOverlay({
     const t = window.setTimeout(() => setTapWarning(null), 2200);
     return () => window.clearTimeout(t);
   }, [tapWarning]);
-
-  // Reset progress stage when replica builder closes
-  useEffect(() => {
-    if (!isBuildingReplica) {
-      setReplicaStageIdx(0);
-    }
-  }, [isBuildingReplica]);
 
   // Helper: analyze either the live camera video OR an uploaded room photo at 160x200 cropped to viewport aspect
   const analyzeSourceFrame = useCallback(
@@ -273,7 +242,7 @@ export function ARMeasurementOverlay({
 
   // Passive real-time plane tracking in pole-ready mode so live Accuracy Meter & pole height stay synced!
   useEffect(() => {
-    if (scanPhase !== 'pole-ready' || isBuildingReplica) return;
+    if (scanPhase !== 'pole-ready') return;
     let cancelled = false;
     const tickPassive = async () => {
       if (cancelled || draggingRef.current !== null) return;
@@ -316,7 +285,6 @@ export function ARMeasurementOverlay({
     };
   }, [
     scanPhase,
-    isBuildingReplica,
     videoRef,
     userAdjustedCeiling,
     userAdjustedFloor,
@@ -428,7 +396,7 @@ export function ARMeasurementOverlay({
   };
 
   const handleToggleAutoScan = useCallback(() => {
-    setReplicaError(null);
+    setPhotoError(null);
     if (scanPhase === 'scanning') {
       onUpdatePointCloud([]);
       onChangeScanPhase('pole-ready');
@@ -446,7 +414,7 @@ export function ARMeasurementOverlay({
   }, [scanPhase, onChangeScanPhase, onUpdatePointCloud]);
 
   const handleToggleFloorCalibrate = useCallback(() => {
-    setReplicaError(null);
+    setPhotoError(null);
     if (scanPhase === 'surface-calibrate') {
       onChangeScanPhase('pole-ready');
       return;
@@ -460,7 +428,7 @@ export function ARMeasurementOverlay({
     e.target.value = '';
     if (!file) return;
     try {
-      setReplicaError(null);
+      setPhotoError(null);
       const dataUrl = await compressImageFileToDataUrl(file, 1024, 0.86);
       onUploadRoomPhoto(dataUrl);
       // Run instant plane analysis on the uploaded room photo to snap pole & boost accuracy
@@ -502,78 +470,20 @@ export function ARMeasurementOverlay({
         }
       }
     } catch (err) {
-      setReplicaError(err instanceof Error ? err.message : 'Could not load room photo.');
+      setPhotoError(err instanceof Error ? err.message : 'Could not load room photo.');
     }
   };
 
   /**
-   * "Use This Fit": Captures the live camera scene (or uploaded room photo) + AR metrics,
-   * runs lightweight on-device SegFormer-B0 + Depth Anything V2 Small spatial reconstruction
-   * (with pixel-CV offline fallback), then opens the 3D Room Replica.
+   * "Use This Fit": Applies the calculated pole height, mount, diameter, and room dimensions
+   * directly into the configurator and closes AR Mode without building any wireframe/blueprint room.
+   * Building a 3D room replica is handled exclusively by the Capture Your Room flow.
    */
-  const handleUseThisFitWithReplica = useCallback(async () => {
-    setReplicaError(null);
-    const curMarkers = markersRef.current;
-    const snapshotDataUrl =
-      (await captureBestVideoFrameDataUrl(videoRef.current, 1024, 0.88, curMarkers.aspect)) ??
-      uploadedPhotoUrl;
-
-    if (!snapshotDataUrl) {
-      setReplicaError(
-        'No live camera frame available to capture your room. Upload a room photo to build your 3D Room Replica, or apply dimensions only.'
-      );
-      return;
-    }
-
-    setIsBuildingReplica(true);
-    setReplicaStageIdx(0);
-
-    try {
-      const displayW = surfaceCalibration?.valid
-        ? surfaceCalibration.rawWidthM
-        : measurement.roomWidthM;
-      const displayD = surfaceCalibration?.valid
-        ? surfaceCalibration.rawDepthM
-        : measurement.roomDepthM;
-
-      const { scene } = await scanRoomLocallyFromDataUrl(
-        snapshotDataUrl,
-        {
-          markers: curMarkers,
-          roomWidthM: displayW,
-          roomDepthM: displayD,
-          ceilingHeightCm: measurement.ceilingHeightCm,
-          distanceM: measurement.distanceM,
-          poleOffsetXM: measurement.poleOffsetXM,
-          floorAccuracyPct: liveAccuracy.floorAccuracyPct,
-          ceilingAccuracyPct: liveAccuracy.ceilingAccuracyPct,
-          overallAccuracyPct: liveAccuracy.overallAccuracyPct,
-          userAdjustedCeiling,
-          userAdjustedFloor,
-        },
-        (stageIdx) => setReplicaStageIdx(stageIdx)
-      );
-
-      setIsBuildingReplica(false);
-      onApplyRoomReplica(measurement, scene);
-    } catch (err) {
-      setIsBuildingReplica(false);
-      setReplicaError(
-        err instanceof Error
-          ? err.message
-          : 'Could not scan room scene. Please retry or apply dimensions only.'
-      );
-    }
-  }, [
-    videoRef,
-    uploadedPhotoUrl,
-    surfaceCalibration,
-    measurement,
-    liveAccuracy,
-    userAdjustedCeiling,
-    userAdjustedFloor,
-    onApplyRoomReplica,
-  ]);
+  const handleUseThisFit = useCallback(() => {
+    setPhotoError(null);
+    onAutoSyncRoom(measurement, false);
+    onExit();
+  }, [measurement, onAutoSyncRoom, onExit]);
 
   const handleFloorSurfaceTap = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (scanPhase !== 'surface-calibrate' || draggingHandle !== null) return;
@@ -787,7 +697,7 @@ export function ARMeasurementOverlay({
       )}
 
       {/* Clean, Minimal Ceiling & Floor Alignment Handles directly over the live camera & 3D pole */}
-      {!isSurfaceMode && !isBuildingReplica && (
+      {!isSurfaceMode && (
         <>
           {/* Slim Ceiling Alignment Handle */}
           <div
@@ -904,7 +814,7 @@ export function ARMeasurementOverlay({
               type="button"
               onClick={() => fileInputRef.current?.click()}
               data-testid="ar-upload-photo-btn"
-              title="Upload a photo of your room to fit pole & generate 3D replica"
+              title="Upload a photo of your room to measure and fit your pole"
               className={`min-h-[34px] px-2 rounded-lg border text-[11px] font-semibold inline-flex items-center gap-1 transition-colors whitespace-nowrap ${
                 uploadedPhotoUrl
                   ? 'border-violet-400/70 bg-violet-500/25 text-violet-100'
@@ -919,7 +829,7 @@ export function ARMeasurementOverlay({
               <button
                 type="button"
                 onClick={() => {
-                  setReplicaError(null);
+                  setPhotoError(null);
                   onReturnToCamera();
                 }}
                 data-testid="ar-return-camera-btn"
@@ -1069,92 +979,25 @@ export function ARMeasurementOverlay({
         )}
       </div>
 
-      {/* Scene Capture & 3D Room Replica Generation Progress Modal */}
-      {isBuildingReplica && (
-        <div
-          className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4 pointer-events-auto"
-          data-testid="ar-replica-progress"
-        >
-          <div className="w-full max-w-sm rounded-2xl border border-cyan-400/35 bg-[#0e111a] p-5 text-zinc-100 shadow-2xl">
-            <div className="flex items-center gap-3">
-              <div className="w-10 h-10 rounded-xl bg-cyan-500/15 border border-cyan-400/40 flex items-center justify-center shrink-0">
-                <Loader2 className="w-5 h-5 text-cyan-300 animate-spin" aria-hidden="true" />
-              </div>
-              <div className="min-w-0">
-                <h3 className="text-sm font-semibold text-white">Building 3D Room Replica</h3>
-                <p className="text-xs text-cyan-200 mt-0.5">{REPLICA_STAGES[replicaStageIdx]}</p>
-              </div>
-            </div>
-            <div className="mt-4 grid grid-cols-4 gap-1.5">
-              {REPLICA_STAGES.map((_, idx) => (
-                <div
-                  key={idx}
-                  className={`h-1.5 rounded-full transition-colors ${
-                    idx <= replicaStageIdx ? 'bg-cyan-400' : 'bg-white/15'
-                  }`}
-                />
-              ))}
-            </div>
-            <p className="mt-3 text-[11px] text-zinc-400">
-              Measuring {displayWidthM.toFixed(1)}×{displayDepthM.toFixed(1)}m ·{' '}
-              {measurement.ceilingHeightM.toFixed(2)}m ceiling ({liveAccuracy.overallAccuracyPct}% fit)
-            </p>
-          </div>
-        </div>
-      )}
-
-      {/* Honest Scene Scan Error Banner (with Retry, Upload Photo, or Apply Dimensions Only) */}
-      {replicaError && !isBuildingReplica && (
+      {/* Photo Upload Error Banner */}
+      {photoError && (
         <div
           className="fixed bottom-28 left-3 right-3 z-50 pointer-events-auto"
-          data-testid="ar-replica-error"
+          data-testid="ar-photo-error"
         >
-          <div className="max-w-xl mx-auto rounded-2xl border border-rose-400/50 bg-[#180f14]/95 p-3 text-rose-100 shadow-2xl">
-            <div className="flex items-start justify-between gap-2">
-              <div className="flex items-start gap-2 min-w-0">
-                <AlertCircle className="w-4 h-4 text-rose-300 shrink-0 mt-0.5" aria-hidden="true" />
-                <p className="text-xs leading-snug">{replicaError}</p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setReplicaError(null)}
-                aria-label="Dismiss error"
-                className="p-0.5 text-rose-300 hover:text-white shrink-0"
-              >
-                <X className="w-4 h-4" />
-              </button>
+          <div className="max-w-xl mx-auto rounded-2xl border border-rose-400/50 bg-[#180f14]/95 p-3 text-rose-100 shadow-2xl flex items-start justify-between gap-2">
+            <div className="flex items-start gap-2 min-w-0">
+              <AlertCircle className="w-4 h-4 text-rose-300 shrink-0 mt-0.5" aria-hidden="true" />
+              <p className="text-xs leading-snug">{photoError}</p>
             </div>
-            <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => fileInputRef.current?.click()}
-                className="px-2.5 py-1.5 rounded-lg border border-white/20 bg-white/10 text-white text-[11px] font-semibold inline-flex items-center gap-1"
-              >
-                <ImagePlus className="w-3.5 h-3.5" aria-hidden="true" />
-                <span>Upload Room Photo</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  void handleUseThisFitWithReplica();
-                }}
-                className="px-2.5 py-1.5 rounded-lg border border-cyan-400/50 bg-cyan-500/20 text-cyan-100 text-[11px] font-semibold"
-              >
-                Retry Scene Scan
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setReplicaError(null);
-                  onAutoSyncRoom(measurement, false);
-                  onExit();
-                }}
-                data-testid="ar-apply-dimensions-only"
-                className="px-2.5 py-1.5 rounded-lg bg-zinc-100 text-zinc-950 text-[11px] font-semibold"
-              >
-                Apply Dimensions Only
-              </button>
-            </div>
+            <button
+              type="button"
+              onClick={() => setPhotoError(null)}
+              aria-label="Dismiss error"
+              className="p-0.5 text-rose-300 hover:text-white shrink-0"
+            >
+              <X className="w-4 h-4" />
+            </button>
           </div>
         </div>
       )}
@@ -1277,20 +1120,12 @@ export function ARMeasurementOverlay({
 
                 <button
                   type="button"
-                  disabled={isBuildingReplica}
-                  onClick={() => {
-                    void handleUseThisFitWithReplica();
-                  }}
+                  onClick={handleUseThisFit}
                   data-testid="ar-done-button"
-                  className="min-h-[34px] px-3.5 rounded-xl bg-zinc-100 hover:bg-white disabled:opacity-60 text-zinc-950 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                  className="min-h-[34px] px-3.5 rounded-xl bg-zinc-100 hover:bg-white text-zinc-950 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
                 >
-                  {isBuildingReplica ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
-                  ) : (
-                    <Sparkles className="w-3.5 h-3.5 text-cyan-700" aria-hidden="true" />
-                  )}
+                  <Check className="w-3.5 h-3.5 text-emerald-700" aria-hidden="true" />
                   <span>Use This Fit</span>
-                  <Check className="w-3 h-3 hidden sm:inline" aria-hidden="true" />
                 </button>
               </div>
             </>

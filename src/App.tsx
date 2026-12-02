@@ -15,7 +15,10 @@ import type {
   RoomWallSlotId,
   RoomWallViewMode,
   ViewportMode,
+  WallCaptureOrientation,
+  WallCornerQuad,
 } from './types/pole';
+import { buildFourWallRoomReplica } from './utils/fourWallReconstructor';
 import {
   ASSEMBLY_STEPS,
   canFitAdditionalPole,
@@ -111,6 +114,23 @@ export default function App() {
     front: null,
     left: null,
   });
+  const [capturedWallOrientations, setCapturedWallOrientations] = useState<
+    Record<RoomWallSlotId, WallCaptureOrientation | null>
+  >({
+    back: null,
+    right: null,
+    front: null,
+    left: null,
+  });
+  const [capturedWallQuads, setCapturedWallQuads] = useState<
+    Record<RoomWallSlotId, WallCornerQuad | null>
+  >({
+    back: null,
+    right: null,
+    front: null,
+    left: null,
+  });
+  const [isRefittingRoom, setIsRefittingRoom] = useState(false);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -202,8 +222,10 @@ export default function App() {
   const handleChangeConfig = useCallback((patch: Partial<PoleRigConfig>) => {
     soundFx.playDetent();
     setConfig((prev) => {
+      const nextEnv = patch.environment ?? prev.environment;
       const nextEnforce = patch.enforceMinClearance ?? prev.enforceMinClearance;
-      const minRoom = getMinRoomSizeM(nextEnforce);
+      // Captured 4-wall room replicas preserve exact calculated rectangular dimensions (even narrow corridors >= 1.5m)
+      const minRoom = nextEnv === 'replica' ? 1.5 : getMinRoomSizeM(nextEnforce);
       const nextCeilingCm =
         patch.ceilingHeightCm !== undefined
           ? Math.max(MIN_CEILING_HEIGHT_CM, Math.min(MAX_CEILING_HEIGHT_CM, Math.round(patch.ceilingHeightCm)))
@@ -477,6 +499,7 @@ export default function App() {
       });
       handleChangeActivePole({
         diameterMm: result.recommendedDiameterMm,
+        heightCm: clampPoleHeightCm(clampedHeightCm, clampedHeightCm),
       });
     },
     [handleChangeConfig, handleChangeActivePole]
@@ -486,69 +509,72 @@ export default function App() {
     (replica: RoomReplicaScene) => {
       soundFx.playMetalSeat();
       setRoomReplica(replica);
-      setReplicaRenderMode('wireframe');
+      setReplicaRenderMode('textured');
       setReplicaWallViewMode('full');
       setShowReplicaDimensions(false);
       setCaptureRoomOpen(false);
       setViewportMode('3d');
       setCompareMode(false);
       setInstallDemoActive(false);
+      if (typeof window !== 'undefined' && window.innerWidth < 640) {
+        setDockCollapsed(true);
+      }
 
+      const clampedHeightCm = Math.max(214, Math.min(434, Math.round(replica.ceilingHeightCm)));
+      const needsCompactClearance = replica.roomWidthM < 3.0 || replica.roomDepthM < 3.0;
       handleChangeConfig({
         environment: 'replica',
         roomWidthM: replica.roomWidthM,
         roomDepthM: replica.roomDepthM,
+        ceilingHeightCm: clampedHeightCm,
         ceilingType: 'flat',
         lighting: 'studio-daylight',
+        ...(needsCompactClearance ? { enforceMinClearance: false } : {}),
       });
+      setPoles((prev) =>
+        prev.map((p) =>
+          p.id === activePoleId ? { ...p, heightCm: clampedHeightCm } : p
+        )
+      );
     },
-    [handleChangeConfig]
+    [activePoleId, handleChangeConfig]
   );
 
-  const handleApplyRoomReplica = useCallback(
-    (result: ARMeasurementResult, replica: RoomReplicaScene) => {
-      soundFx.playMetalSeat();
-      setRoomReplica(replica);
-      setShowInferredObjects(true);
-      setReplicaRenderMode('wireframe');
-      setShowReplicaDimensions(false);
-
-      const clampedHeightCm = Math.max(
-        MIN_CEILING_HEIGHT_CM,
-        Math.min(MAX_CEILING_HEIGHT_CM, replica.ceilingHeightCm)
-      );
-      const nextLighting = replica.depthMesh
-        ? 'studio-daylight'
-        : replica.lightingMood === 'dim'
-          ? 'mood-neon'
-          : 'studio-daylight';
-      const nextMount =
-        clampedHeightCm >= 224 && clampedHeightCm <= 335
-          ? 'tension'
-          : clampedHeightCm > 335
-            ? 'permanent-ceiling'
-            : result.recommendedMount;
-
-      handleChangeConfig({
-        ceilingHeightCm: clampedHeightCm,
-        roomWidthM: replica.roomWidthM,
-        roomDepthM: replica.roomDepthM,
-        mount: nextMount,
-        environment: 'replica',
-        lighting: nextLighting,
-      });
-      handleChangeActivePole({
-        diameterMm: result.recommendedDiameterMm,
-        heightCm: clampPoleHeightCm(clampedHeightCm, clampedHeightCm),
-      });
-
-      stopArCamera();
-      window.setTimeout(
-        () => viewportRef.current?.focusCamera(replica.depthMesh ? 'replica-match' : 'full-rig'),
-        110
-      );
+  const handleRefitFourWallLens = useCallback(
+    async (nextFovDeg: number) => {
+      if (isRefittingRoom) return;
+      if (
+        !capturedWallPhotos.back ||
+        !capturedWallPhotos.right ||
+        !capturedWallPhotos.front ||
+        !capturedWallPhotos.left
+      ) {
+        return;
+      }
+      soundFx.playDetent();
+      setIsRefittingRoom(true);
+      try {
+        const refitted = await buildFourWallRoomReplica(
+          capturedWallPhotos,
+          config.ceilingHeightCm,
+          {
+            orientations: capturedWallOrientations,
+            cornerQuads: capturedWallQuads,
+            lensFovDegOverride: nextFovDeg,
+          }
+        );
+        setRoomReplica(refitted);
+      } finally {
+        setIsRefittingRoom(false);
+      }
     },
-    [handleChangeConfig, handleChangeActivePole, stopArCamera]
+    [
+      isRefittingRoom,
+      capturedWallPhotos,
+      capturedWallOrientations,
+      capturedWallQuads,
+      config.ceilingHeightCm,
+    ]
   );
 
   const acquireArCameraStream = useCallback(async () => {
@@ -979,6 +1005,8 @@ export default function App() {
                 soundFx.playDetent();
                 setCaptureRoomOpen(true);
               }}
+              onRefitFourWallLens={handleRefitFourWallLens}
+              isRefittingRoom={isRefittingRoom}
               onExitReplica={() => {
                 soundFx.playDetent();
                 handleChangeConfig({ environment: 'studio' });
@@ -1023,7 +1051,6 @@ export default function App() {
           onChangeFinish={(finish) => handleChangeActivePole({ finish })}
           onToggleSpin={() => handleChangeActivePole({ isSpinning: !activePole.isSpinning })}
           onAutoSyncRoom={handleAutoSyncARRoom}
-          onApplyRoomReplica={handleApplyRoomReplica}
           onExit={stopArCamera}
         />
       )}
@@ -1080,6 +1107,10 @@ export default function App() {
         ceilingHeightCm={config.ceilingHeightCm}
         photos={capturedWallPhotos}
         onChangePhotos={setCapturedWallPhotos}
+        orientations={capturedWallOrientations}
+        onChangeOrientations={setCapturedWallOrientations}
+        cornerQuads={capturedWallQuads}
+        onChangeCornerQuads={setCapturedWallQuads}
         onClose={() => setCaptureRoomOpen(false)}
         onGenerateRoom={handleApplyFourWallRoom}
       />

@@ -1314,9 +1314,10 @@ export const PoleViewport3D = forwardRef<PoleViewportHandle, PoleViewport3DProps
       const api = sceneApiRef.current;
       if (!api.camera) return;
 
-      const W = Math.max(2.6, config.roomWidthM);
-      const D = Math.max(2.6, config.roomDepthM);
+      const W = Math.max(1.5, config.roomWidthM);
+      const D = Math.max(1.5, config.roomDepthM);
       const H = Math.max(2.1, config.ceilingHeightCm / 100);
+      const maxSpan = Math.max(W, D);
       const isPortrait =
         typeof window !== 'undefined' &&
         window.innerWidth < 640 &&
@@ -1326,14 +1327,26 @@ export const PoleViewport3D = forwardRef<PoleViewportHandle, PoleViewport3DProps
 
       let pos: THREE.Vector3;
       if (replicaWallViewMode === 'front-open') {
-        pos = new THREE.Vector3(0, H * 0.56, D * 1.12 * distMult);
+        pos = new THREE.Vector3(0, H * 0.54, Math.max(D * 1.12, maxSpan * 0.96) * distMult);
       } else if (replicaWallViewMode === 'back-left') {
-        pos = new THREE.Vector3(W * 0.72 * distMult, H * 0.64, D * 0.92 * distMult);
+        pos = new THREE.Vector3(
+          Math.max(W * 0.78, maxSpan * 0.62) * distMult,
+          H * 0.62,
+          Math.max(D * 0.92, maxSpan * 0.78) * distMult
+        );
       } else if (replicaWallViewMode === 'back-right') {
-        pos = new THREE.Vector3(-W * 0.72 * distMult, H * 0.64, D * 0.92 * distMult);
+        pos = new THREE.Vector3(
+          -Math.max(W * 0.78, maxSpan * 0.62) * distMult,
+          H * 0.62,
+          Math.max(D * 0.92, maxSpan * 0.78) * distMult
+        );
       } else {
-        // Full 4-wall room: gentle 3/4 perspective showcasing back, side walls & floor grid
-        pos = new THREE.Vector3(W * 0.34 * distMult, H * 0.6, D * 1.08 * distMult);
+        // Full 4-wall room: balanced 3/4 view that clearly reveals rectangular proportions (corridors & rooms)
+        pos = new THREE.Vector3(
+          Math.max(W * 0.48, maxSpan * 0.38) * distMult,
+          H * 0.6,
+          Math.max(D * 1.05, maxSpan * 0.92) * distMult
+        );
       }
       api.startCameraTransition(pos, target);
     }, [

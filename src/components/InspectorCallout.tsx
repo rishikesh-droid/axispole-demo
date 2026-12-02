@@ -1,11 +1,15 @@
 import {
   Box,
   Camera,
+  Compass,
   Eye,
   EyeOff,
+  Loader2,
+  Minus,
   Move,
   Pause,
   Play,
+  Plus,
   RotateCcw,
   Ruler,
   ShieldCheck,
@@ -73,6 +77,8 @@ interface InspectorCalloutProps {
   replicaWallViewMode: RoomWallViewMode;
   onChangeReplicaWallViewMode: (mode: RoomWallViewMode) => void;
   onOpenRoomCapture: () => void;
+  onRefitFourWallLens?: (nextFovDeg: number) => void;
+  isRefittingRoom?: boolean;
   onExitReplica: () => void;
   showReplicaDimensions: boolean;
   onToggleReplicaDimensions: () => void;
@@ -111,6 +117,8 @@ export function InspectorCallout({
   replicaWallViewMode,
   onChangeReplicaWallViewMode,
   onOpenRoomCapture,
+  onRefitFourWallLens,
+  isRefittingRoom = false,
   onExitReplica,
   showReplicaDimensions,
   onToggleReplicaDimensions,
@@ -492,6 +500,17 @@ export function InspectorCallout({
                     <span>My Room (4 Walls)</span>
                   </span>
 
+                  {roomReplica.fourWallRoom.compassAligned && (
+                    <span
+                      className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md bg-emerald-500/15 border border-emerald-400/35 text-emerald-500 text-[9.5px] font-semibold whitespace-nowrap"
+                      title="Wall directions aligned using your phone compass"
+                      data-testid="hud-compass-aligned-badge"
+                    >
+                      <Compass className="w-2.5 h-2.5" aria-hidden="true" />
+                      <span>Compass</span>
+                    </span>
+                  )}
+
                   <span className={`hidden sm:inline h-3 w-px shrink-0 ${dividerBg}`} aria-hidden="true" />
 
                   {/* 4-Wall Cutaway View Modes: Full Room | From Front | Back + Left | Back + Right */}
@@ -547,6 +566,58 @@ export function InspectorCallout({
                       </button>
                     ))}
                   </div>
+
+                  {/* Live Corner Fit / Lens FOV Fine Calibration (no recapturing needed) */}
+                  {onRefitFourWallLens && (
+                    <div
+                      className="inline-flex items-center gap-0.5 rounded-lg border border-white/15 px-1 py-0.5"
+                      role="group"
+                      aria-label="Corner Fit lens calibration"
+                      data-testid="corner-fit-controls"
+                    >
+                      <span className={`text-[9.5px] font-semibold px-1 whitespace-nowrap ${mutedClass}`}>
+                        Corner Fit
+                      </span>
+                      <button
+                        type="button"
+                        disabled={isRefittingRoom || (roomReplica.fourWallRoom.lensFovDeg ?? 98) <= 74}
+                        onClick={() =>
+                          onRefitFourWallLens(
+                            Math.max(74, (roomReplica.fourWallRoom?.lensFovDeg ?? 98) - 6)
+                          )
+                        }
+                        aria-label="Tighter corner lens fit"
+                        data-testid="corner-fit-minus"
+                        className={`p-0.5 rounded border disabled:opacity-35 ${btnIdle}`}
+                      >
+                        <Minus className="w-2.5 h-2.5" />
+                      </button>
+                      <span
+                        className="font-mono text-[9.5px] font-bold tabular-nums px-1 min-w-[30px] text-center"
+                        data-testid="corner-fit-value"
+                      >
+                        {isRefittingRoom ? (
+                          <Loader2 className="w-2.5 h-2.5 animate-spin inline" />
+                        ) : (
+                          `${roomReplica.fourWallRoom.lensFovDeg ?? 98}°`
+                        )}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={isRefittingRoom || (roomReplica.fourWallRoom.lensFovDeg ?? 98) >= 118}
+                        onClick={() =>
+                          onRefitFourWallLens(
+                            Math.min(118, (roomReplica.fourWallRoom?.lensFovDeg ?? 98) + 6)
+                          )
+                        }
+                        aria-label="Wider corner lens fit"
+                        data-testid="corner-fit-plus"
+                        className={`p-0.5 rounded border disabled:opacity-35 ${btnIdle}`}
+                      >
+                        <Plus className="w-2.5 h-2.5" />
+                      </button>
+                    </div>
+                  )}
 
                   <button
                     type="button"
