@@ -15,6 +15,7 @@ import {
   computeEffectiveVaultRad,
   getWallClearanceMarginM,
 } from '../utils/poleConfig';
+import { formatFeetInches } from '../data/xpoleCatalog';
 import type { ProceduralTextureSet } from './proceduralTextures';
 import { createRoomReplicaRig } from './roomReplicaBuilder';
 
@@ -572,6 +573,155 @@ export function createEnvironmentRig(
 
   // --- SCANNED 3D ROOM REPLICA FURNITURE & ARCHITECTURAL RIG ---
   const roomReplicaRig = createRoomReplicaRig(group, onAssetLoaded);
+
+  // --- SUBTLE ARCHITECTURAL 3D ROOM DIMENSION ARROWS (Width, Length, Height) ---
+  const roomDimGroup = new THREE.Group();
+  roomDimGroup.name = 'XPole_RoomDimensionArrows';
+
+  const dimLineMat = new THREE.LineBasicMaterial({
+    color: 0x4c4660,
+    transparent: true,
+    opacity: 0.58,
+  });
+  const dimConeMat = new THREE.MeshBasicMaterial({
+    color: 0x4c4660,
+    transparent: true,
+    opacity: 0.72,
+  });
+
+  const makeUnitLine = () =>
+    new THREE.Line(
+      new THREE.BufferGeometry().setFromPoints([
+        new THREE.Vector3(-0.5, 0, 0),
+        new THREE.Vector3(0.5, 0, 0),
+      ]),
+      dimLineMat
+    );
+
+  const arrowConeGeo = new THREE.ConeGeometry(0.024, 0.088, 10);
+
+  // Width (X axis along front floor edge)
+  const dimWidthShaft = makeUnitLine();
+  const dimWidthTickL = makeUnitLine();
+  const dimWidthTickR = makeUnitLine();
+  dimWidthTickL.rotation.y = Math.PI / 2;
+  dimWidthTickR.rotation.y = Math.PI / 2;
+  const dimWidthHeadL = new THREE.Mesh(arrowConeGeo, dimConeMat);
+  dimWidthHeadL.rotation.z = Math.PI / 2;
+  const dimWidthHeadR = new THREE.Mesh(arrowConeGeo, dimConeMat);
+  dimWidthHeadR.rotation.z = -Math.PI / 2;
+
+  // Length / Depth (Z axis along right floor edge)
+  const dimDepthShaft = makeUnitLine();
+  dimDepthShaft.rotation.y = Math.PI / 2;
+  const dimDepthTickB = makeUnitLine();
+  const dimDepthTickF = makeUnitLine();
+  const dimDepthHeadB = new THREE.Mesh(arrowConeGeo, dimConeMat);
+  dimDepthHeadB.rotation.x = -Math.PI / 2;
+  const dimDepthHeadF = new THREE.Mesh(arrowConeGeo, dimConeMat);
+  dimDepthHeadF.rotation.x = Math.PI / 2;
+
+  // Height (Y axis along outer back-right vertical edge)
+  const dimHeightShaft = makeUnitLine();
+  dimHeightShaft.rotation.z = Math.PI / 2;
+  const dimHeightTickBot = makeUnitLine();
+  const dimHeightTickTop = makeUnitLine();
+  const dimHeightHeadBot = new THREE.Mesh(arrowConeGeo, dimConeMat);
+  dimHeightHeadBot.rotation.z = Math.PI;
+  const dimHeightHeadTop = new THREE.Mesh(arrowConeGeo, dimConeMat);
+
+  function createDimLabelSprite(): THREE.Sprite {
+    const mat = new THREE.SpriteMaterial({
+      transparent: true,
+      depthTest: false,
+      depthWrite: false,
+      opacity: 0.92,
+    });
+    const sprite = new THREE.Sprite(mat);
+    sprite.renderOrder = 15;
+    return sprite;
+  }
+
+  const dimWidthSprite = createDimLabelSprite();
+  const dimDepthSprite = createDimLabelSprite();
+  const dimHeightSprite = createDimLabelSprite();
+
+  const dimLabelCache: Record<'w' | 'd' | 'h', { key: string; tex: THREE.CanvasTexture | null }> = {
+    w: { key: '', tex: null },
+    d: { key: '', tex: null },
+    h: { key: '', tex: null },
+  };
+
+  function updateDimLabelSprite(
+    slot: 'w' | 'd' | 'h',
+    sprite: THREE.Sprite,
+    text: string,
+    isLightBg: boolean
+  ): void {
+    if (typeof document === 'undefined') return;
+    const cacheKey = `${text}|${isLightBg ? 'L' : 'D'}`;
+    if (dimLabelCache[slot].key === cacheKey) return;
+
+    const canvas = document.createElement('canvas');
+    canvas.width = 320;
+    canvas.height = 84;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      const padX = 16;
+      const padY = 14;
+      const rw = canvas.width - padX * 2;
+      const rh = canvas.height - padY * 2;
+      const radius = 20;
+
+      ctx.beginPath();
+      ctx.roundRect(padX, padY, rw, rh, radius);
+      ctx.fillStyle = isLightBg ? 'rgba(255, 255, 255, 0.84)' : 'rgba(15, 17, 26, 0.72)';
+      ctx.fill();
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = isLightBg ? 'rgba(109, 40, 217, 0.24)' : 'rgba(196, 181, 253, 0.28)';
+      ctx.stroke();
+
+      ctx.font = '600 28px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillStyle = isLightBg ? '#3b3355' : '#e4e7f5';
+      ctx.fillText(text, canvas.width / 2, canvas.height / 2 + 1);
+    }
+
+    const nextTex = new THREE.CanvasTexture(canvas);
+    nextTex.colorSpace = THREE.SRGBColorSpace;
+    nextTex.minFilter = THREE.LinearFilter;
+    nextTex.magFilter = THREE.LinearFilter;
+
+    dimLabelCache[slot].tex?.dispose();
+    dimLabelCache[slot] = { key: cacheKey, tex: nextTex };
+    const mat = sprite.material as THREE.SpriteMaterial;
+    mat.map = nextTex;
+    mat.needsUpdate = true;
+  }
+
+  roomDimGroup.add(
+    dimWidthShaft,
+    dimWidthTickL,
+    dimWidthTickR,
+    dimWidthHeadL,
+    dimWidthHeadR,
+    dimWidthSprite,
+    dimDepthShaft,
+    dimDepthTickB,
+    dimDepthTickF,
+    dimDepthHeadB,
+    dimDepthHeadF,
+    dimDepthSprite,
+    dimHeightShaft,
+    dimHeightTickBot,
+    dimHeightTickTop,
+    dimHeightHeadBot,
+    dimHeightHeadTop,
+    dimHeightSprite
+  );
+  group.add(roomDimGroup);
 
   scene.add(group);
 
@@ -1298,6 +1448,78 @@ export function createEnvironmentRig(
     } else {
       boundaryLine.visible = false;
     }
+
+    // Subtle Architectural 3D Dimension Arrows around room exterior (Width, Length, Height)
+    const isLightDimBg = hasCustomReplicaShell
+      ? replicaRenderMode !== 'blueprint'
+      : config.lighting === 'studio-daylight';
+    dimLineMat.color.setHex(isLightDimBg ? 0x52486b : 0xc4c9de);
+    dimLineMat.opacity = isLightDimBg ? 0.56 : 0.46;
+    dimConeMat.color.setHex(isLightDimBg ? 0x6d28d9 : 0xc4b5fd);
+    dimConeMat.opacity = isLightDimBg ? 0.68 : 0.6;
+
+    const dimOffset = Math.max(0.2, Math.min(0.3, Math.min(W, D) * 0.06));
+    const tickLen = 0.14;
+    const arrowY = 0.025;
+    const labelScale = Math.max(0.68, Math.min(0.96, Math.max(W, D) * 0.16));
+
+    // Width arrow along front exterior (z = +D/2 + dimOffset)
+    const frontZ = D / 2 + dimOffset;
+    dimWidthShaft.position.set(0, arrowY, frontZ);
+    dimWidthShaft.scale.set(Math.max(0.2, W - 0.08), 1, 1);
+    dimWidthTickL.position.set(-W / 2, arrowY, frontZ - dimOffset * 0.35);
+    dimWidthTickL.scale.set(tickLen, 1, 1);
+    dimWidthTickR.position.set(W / 2, arrowY, frontZ - dimOffset * 0.35);
+    dimWidthTickR.scale.set(tickLen, 1, 1);
+    dimWidthHeadL.position.set(-W / 2 + 0.044, arrowY, frontZ);
+    dimWidthHeadR.position.set(W / 2 - 0.044, arrowY, frontZ);
+
+    const widthText =
+      config.heightUnit === 'ft'
+        ? `W · ${(W * 3.28084).toFixed(1)} ft`
+        : `W · ${W.toFixed(2)} m`;
+    updateDimLabelSprite('w', dimWidthSprite, widthText, isLightDimBg);
+    dimWidthSprite.position.set(0, arrowY + 0.1, frontZ + 0.04);
+    dimWidthSprite.scale.set(labelScale, labelScale * (84 / 320), 1);
+
+    // Length arrow along right exterior (x = +W/2 + dimOffset)
+    const rightX = W / 2 + dimOffset;
+    dimDepthShaft.position.set(rightX, arrowY, 0);
+    dimDepthShaft.scale.set(Math.max(0.2, D - 0.08), 1, 1);
+    dimDepthTickB.position.set(rightX - dimOffset * 0.35, arrowY, -D / 2);
+    dimDepthTickB.scale.set(tickLen, 1, 1);
+    dimDepthTickF.position.set(rightX - dimOffset * 0.35, arrowY, D / 2);
+    dimDepthTickF.scale.set(tickLen, 1, 1);
+    dimDepthHeadB.position.set(rightX, arrowY, -D / 2 + 0.044);
+    dimDepthHeadF.position.set(rightX, arrowY, D / 2 - 0.044);
+
+    const depthText =
+      config.heightUnit === 'ft'
+        ? `L · ${(D * 3.28084).toFixed(1)} ft`
+        : `L · ${D.toFixed(2)} m`;
+    updateDimLabelSprite('d', dimDepthSprite, depthText, isLightDimBg);
+    dimDepthSprite.position.set(rightX + 0.16, arrowY + 0.1, 0);
+    dimDepthSprite.scale.set(labelScale, labelScale * (84 / 320), 1);
+
+    // Ceiling Height vertical arrow along back-right exterior corner
+    const heightX = W / 2 + dimOffset;
+    const heightZ = -D / 2 - 0.06;
+    dimHeightShaft.position.set(heightX, H / 2, heightZ);
+    dimHeightShaft.scale.set(Math.max(0.2, H - 0.08), 1, 1);
+    dimHeightTickBot.position.set(heightX - dimOffset * 0.35, 0.015, heightZ);
+    dimHeightTickBot.scale.set(tickLen, 1, 1);
+    dimHeightTickTop.position.set(heightX - dimOffset * 0.35, H, heightZ);
+    dimHeightTickTop.scale.set(tickLen, 1, 1);
+    dimHeightHeadBot.position.set(heightX, 0.044, heightZ);
+    dimHeightHeadTop.position.set(heightX, H - 0.044, heightZ);
+
+    const heightText =
+      config.heightUnit === 'ft'
+        ? `H · ${formatFeetInches(config.ceilingHeightCm)}`
+        : `H · ${Math.round(config.ceilingHeightCm * 10)} mm`;
+    updateDimLabelSprite('h', dimHeightSprite, heightText, isLightDimBg);
+    dimHeightSprite.position.set(heightX + 0.24, H * 0.52, heightZ);
+    dimHeightSprite.scale.set(labelScale, labelScale * (84 / 320), 1);
   }
 
   return {
@@ -1336,6 +1558,15 @@ export function createEnvironmentRig(
       wallBrandMat.dispose();
       brandTexLight?.dispose();
       brandTexDarkWall?.dispose();
+      dimLineMat.dispose();
+      dimConeMat.dispose();
+      arrowConeGeo.dispose();
+      (dimWidthSprite.material as THREE.SpriteMaterial).dispose();
+      (dimDepthSprite.material as THREE.SpriteMaterial).dispose();
+      (dimHeightSprite.material as THREE.SpriteMaterial).dispose();
+      dimLabelCache.w.tex?.dispose();
+      dimLabelCache.d.tex?.dispose();
+      dimLabelCache.h.tex?.dispose();
       scene.remove(group);
       scene.remove(
         hemiLight,

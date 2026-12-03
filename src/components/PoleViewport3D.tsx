@@ -1064,6 +1064,8 @@ export const PoleViewport3D = forwardRef<PoleViewportHandle, PoleViewport3DProps
             const rawX = _floorHit.x + _dragOffset.x;
             const rawZ = _floorHit.z + _dragOffset.z;
             const others = s.poles.filter((p) => p.id !== poleItem.id);
+            const obstacles =
+              s.config.environment === 'replica' && s.roomReplica ? s.roomReplica.objects : [];
             const clamped = clampPolePosition(
               rawX,
               rawZ,
@@ -1071,7 +1073,9 @@ export const PoleViewport3D = forwardRef<PoleViewportHandle, PoleViewport3DProps
               s.config.roomDepthM,
               s.config.mount,
               others,
-              s.config.enforceMinClearance
+              s.config.enforceMinClearance,
+              s.config.clearanceRadiusM,
+              obstacles
             );
 
             dragHitWall = clamped.hitWallBoundary || clamped.hitPoleBoundary;

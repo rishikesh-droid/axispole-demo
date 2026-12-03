@@ -35,9 +35,9 @@ test('dragging in floor plan coordinates clamps identically to 3D room bounds', 
   const rect = computeFloorPlanRect(1000, 760, 5.4, 5.2, 1.0);
   // Attempt to drag far past right wall
   const rawWorld = floorPlanToWorld(rect.x + rect.width + 200, rect.y + rect.height / 2, 5.4, 5.2, rect);
-  const clamped = clampPolePosition(rawWorld.x, rawWorld.z, 5.4, 5.2, 'tension', [], true);
+  const clamped = clampPolePosition(rawWorld.x, rawWorld.z, 5.4, 5.2, 'permanent-ceiling', [], true, 1.83);
   assert.equal(clamped.hitWallBoundary, true);
-  assert.ok(Math.abs(clamped.x - (5.4 / 2 - 1.25)) < 1e-3);
+  assert.ok(Math.abs(clamped.x - (5.4 / 2 - 1.83)) < 1e-3);
   assert.ok(Math.abs(clamped.z) < 1e-3);
 });
 

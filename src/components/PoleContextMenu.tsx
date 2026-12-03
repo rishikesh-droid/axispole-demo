@@ -16,6 +16,7 @@ import type {
   PoleFinishId,
   PoleInstance,
   PoleRigConfig,
+  RoomReplicaScene,
   ViewportMode,
 } from '../types/pole';
 import {
@@ -30,6 +31,7 @@ interface PoleContextMenuProps {
   menu: PoleContextMenuState | null;
   config: PoleRigConfig;
   poles: PoleInstance[];
+  roomReplica?: RoomReplicaScene | null;
   canAddPole: boolean;
   viewportMode: ViewportMode;
   moveMode: boolean;
@@ -55,6 +57,7 @@ export function PoleContextMenu({
   menu,
   config,
   poles,
+  roomReplica,
   canAddPole,
   viewportMode,
   moveMode,
@@ -121,7 +124,13 @@ export function PoleContextMenu({
   const targetPole = menu.poleId ? poles.find((p) => p.id === menu.poleId) ?? null : null;
   const targetPoleIndex = targetPole ? poles.findIndex((p) => p.id === targetPole.id) : -1;
 
-  const wallMarginM = getWallClearanceMarginM(config.mount, config.enforceMinClearance);
+  const wallMarginM = getWallClearanceMarginM(
+    config.mount,
+    config.enforceMinClearance,
+    config.clearanceRadiusM
+  );
+  const obstacles =
+    config.environment === 'replica' && roomReplica ? roomReplica.objects : [];
   const hasExactPoint =
     typeof menu.worldX === 'number' &&
     typeof menu.worldZ === 'number' &&
@@ -137,7 +146,9 @@ export function PoleContextMenu({
       config.roomWidthM,
       config.roomDepthM,
       config.mount,
-      config.enforceMinClearance
+      config.enforceMinClearance,
+      config.clearanceRadiusM,
+      obstacles
     );
 
   const surfaceClass = isNeon

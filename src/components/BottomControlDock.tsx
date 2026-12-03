@@ -42,7 +42,6 @@ import type {
   PriceTierId,
 } from '../types/pole';
 import {
-  BASE_MOUNTS,
   DIAMETER_OPTIONS,
   getCushionHeightCm,
   getMinRoomSizeM,
@@ -104,7 +103,7 @@ interface BottomControlDockProps {
   contextualStrip?: ReactNode;
 }
 
-const MOUNT_ORDER: BaseMountId[] = ['tension', 'permanent-ceiling'];
+const MOUNT_ORDER: BaseMountId[] = ['permanent-ceiling'];
 const TIER_ORDER: PriceTierId[] = ['retail', 'wholesale20', 'wholesale30'];
 
 const CLEARANCE_OPTIONS: {
@@ -113,10 +112,10 @@ const CLEARANCE_OPTIONS: {
   radiusM: number;
   enforce: boolean;
 }[] = [
-  { id: '4ft', label: '4 ft (1.25 m) · Standard', radiusM: 1.25, enforce: true },
-  { id: '5ft', label: '5 ft (1.52 m) · Comfort', radiusM: 1.52, enforce: true },
-  { id: '6ft', label: '6 ft (1.83 m) · Studio Pro', radiusM: 1.83, enforce: true },
-  { id: 'off', label: 'Compact (0.35 m · No Limit)', radiusM: 0.35, enforce: false },
+  { id: '6ft', label: '6 ft (1.83 m)', radiusM: 1.83, enforce: true },
+  { id: '7ft', label: '7 ft (2.13 m)', radiusM: 2.13, enforce: true },
+  { id: '8ft', label: '8 ft (2.44 m)', radiusM: 2.44, enforce: true },
+  { id: 'off', label: 'Dev Test · No Clearance', radiusM: 0.2, enforce: false },
 ];
 
 function LightingIcon({ preset }: { preset: LightingPreset }) {
@@ -207,13 +206,21 @@ export function BottomControlDock({
   const ceilingImperial = cmToFeetAndInches(config.ceilingHeightCm);
   const ceilingMm = Math.round(config.ceilingHeightCm * 10);
 
+  const isMyRoomReadOnly = config.environment === 'replica' && hasRoomReplica;
+
   const selectedClearanceId = !config.enforceMinClearance
     ? 'off'
-    : config.clearanceRadiusM >= 1.7
-      ? '6ft'
-      : config.clearanceRadiusM >= 1.4
-        ? '5ft'
-        : '4ft';
+    : config.clearanceRadiusM >= 2.3
+      ? '8ft'
+      : config.clearanceRadiusM >= 1.98
+        ? '7ft'
+        : '6ft';
+
+  const extraIncludedItems = activeResolution.part.included[activePole.finish] ?? [];
+  const whatsIncludedItems = [
+    ...extraIncludedItems,
+    ...XPOLE_CATALOG.alwaysIncluded.filter((item) => !extraIncludedItems.includes(item)),
+  ];
 
   // Frosted Glass & X-POLE Brand Surface Tokens
   const dockShellGlass = isNeon
@@ -440,14 +447,14 @@ export function BottomControlDock({
                 type="button"
                 onClick={() => onOpenModal('export-ar')}
                 data-testid="dock-cad-button"
-                title="Export 3D CAD (.GLB / .OBJ / .USDZ)"
-                aria-label="Export CAD"
+                title="Export 3D Model (.GLB) & PNG Snapshot"
+                aria-label="Export"
                 className={`${
                   dockCollapsed ? 'hidden sm:inline-flex' : 'inline-flex'
                 } min-h-[30px] sm:min-h-[32px] px-2 sm:px-2.5 py-1 rounded-xl border text-[11px] font-semibold items-center gap-1.5 whitespace-nowrap shrink-0 ${glassBtnIdle}`}
               >
                 <Box className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                <span className="hidden lg:inline">Export CAD</span>
+                <span className="hidden lg:inline">Export</span>
               </button>
 
               <button
@@ -508,8 +515,23 @@ export function BottomControlDock({
                 >
                       {/* Col 1: Floor Width & Length */}
                       <div className="space-y-2">
-                        <div className="flex items-center justify-between">
-                          <span className={labelText}>Room Dimensions</span>
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5">
+                            <span className={labelText}>Room Dimensions</span>
+                            {isMyRoomReadOnly && (
+                              <span
+                                data-testid="room-dims-readonly-badge"
+                                className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md border text-[9px] font-semibold ${
+                                  isDark
+                                    ? 'bg-white/8 border-white/15 text-zinc-300'
+                                    : 'bg-stone-100 border-stone-300 text-stone-600'
+                                }`}
+                              >
+                                <Lock className="w-2.5 h-2.5" aria-hidden="true" />
+                                <span>Read-only</span>
+                              </span>
+                            )}
+                          </div>
                           <span className={`font-mono text-[10.5px] tabular-nums ${mutedText}`}>
                             {floorAreaSqFt} sq ft · {floorAreaSqM.toFixed(1)} m²
                           </span>
@@ -524,6 +546,8 @@ export function BottomControlDock({
                                 id="room-width-input"
                                 data-testid="room-width-input"
                                 type="number"
+                                readOnly={isMyRoomReadOnly}
+                                disabled={isMyRoomReadOnly}
                                 step={config.heightUnit === 'ft' ? 0.5 : 0.1}
                                 min={
                                   config.heightUnit === 'ft'
@@ -537,6 +561,7 @@ export function BottomControlDock({
                                 }
                                 value={config.heightUnit === 'ft' ? roomWidthFt : Number(config.roomWidthM.toFixed(1))}
                                 onChange={(e) => {
+                                  if (isMyRoomReadOnly) return;
                                   const raw = Number(e.target.value);
                                   if (!Number.isFinite(raw)) return;
                                   const meters = config.heightUnit === 'ft' ? raw / 3.28084 : raw;
@@ -546,7 +571,9 @@ export function BottomControlDock({
                                     ),
                                   });
                                 }}
-                                className={`w-full rounded-lg border px-2.5 py-1.5 pr-7 font-mono text-xs font-semibold tabular-nums outline-none ${inputGlass}`}
+                                className={`w-full rounded-lg border px-2.5 py-1.5 pr-7 font-mono text-xs font-semibold tabular-nums outline-none ${inputGlass} ${
+                                  isMyRoomReadOnly ? 'opacity-65 cursor-not-allowed' : ''
+                                }`}
                               />
                               <span className={`pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-[10px] ${mutedText}`}>
                                 {config.heightUnit === 'ft' ? 'ft' : 'm'}
@@ -555,11 +582,15 @@ export function BottomControlDock({
                             <input
                               aria-label="Room width slider"
                               type="range"
+                              disabled={isMyRoomReadOnly}
                               min={Math.round(minRoomSizeM * 10)}
                               max={Math.round(MAX_ROOM_SIZE_M * 10)}
                               value={Math.round(config.roomWidthM * 10)}
-                              onChange={(e) => onChangeConfig({ roomWidthM: Number(e.target.value) / 10 })}
-                              className="axis-slider w-full"
+                              onChange={(e) => {
+                                if (isMyRoomReadOnly) return;
+                                onChangeConfig({ roomWidthM: Number(e.target.value) / 10 });
+                              }}
+                              className={`axis-slider w-full ${isMyRoomReadOnly ? 'opacity-45 cursor-not-allowed' : ''}`}
                             />
                           </div>
 
@@ -572,6 +603,8 @@ export function BottomControlDock({
                                 id="room-length-input"
                                 data-testid="room-length-input"
                                 type="number"
+                                readOnly={isMyRoomReadOnly}
+                                disabled={isMyRoomReadOnly}
                                 step={config.heightUnit === 'ft' ? 0.5 : 0.1}
                                 min={
                                   config.heightUnit === 'ft'
@@ -585,6 +618,7 @@ export function BottomControlDock({
                                 }
                                 value={config.heightUnit === 'ft' ? roomLengthFt : Number(config.roomDepthM.toFixed(1))}
                                 onChange={(e) => {
+                                  if (isMyRoomReadOnly) return;
                                   const raw = Number(e.target.value);
                                   if (!Number.isFinite(raw)) return;
                                   const meters = config.heightUnit === 'ft' ? raw / 3.28084 : raw;
@@ -594,7 +628,9 @@ export function BottomControlDock({
                                     ),
                                   });
                                 }}
-                                className={`w-full rounded-lg border px-2.5 py-1.5 pr-7 font-mono text-xs font-semibold tabular-nums outline-none ${inputGlass}`}
+                                className={`w-full rounded-lg border px-2.5 py-1.5 pr-7 font-mono text-xs font-semibold tabular-nums outline-none ${inputGlass} ${
+                                  isMyRoomReadOnly ? 'opacity-65 cursor-not-allowed' : ''
+                                }`}
                               />
                               <span className={`pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-[10px] ${mutedText}`}>
                                 {config.heightUnit === 'ft' ? 'ft' : 'm'}
@@ -603,11 +639,15 @@ export function BottomControlDock({
                             <input
                               aria-label="Room length slider"
                               type="range"
+                              disabled={isMyRoomReadOnly}
                               min={Math.round(minRoomSizeM * 10)}
                               max={Math.round(MAX_ROOM_SIZE_M * 10)}
                               value={Math.round(config.roomDepthM * 10)}
-                              onChange={(e) => onChangeConfig({ roomDepthM: Number(e.target.value) / 10 })}
-                              className="axis-slider w-full"
+                              onChange={(e) => {
+                                if (isMyRoomReadOnly) return;
+                                onChangeConfig({ roomDepthM: Number(e.target.value) / 10 });
+                              }}
+                              className={`axis-slider w-full ${isMyRoomReadOnly ? 'opacity-45 cursor-not-allowed' : ''}`}
                             />
                           </div>
                         </div>
@@ -616,9 +656,24 @@ export function BottomControlDock({
                       {/* Col 2: Ceiling Height */}
                       <div className={`space-y-2 md:border-l md:pl-4 ${dividerClass}`}>
                         <div className="flex items-center justify-between gap-2">
-                          <label htmlFor="ceiling-height-slider" className={labelText}>
-                            Ceiling Height
-                          </label>
+                          <div className="flex items-center gap-1.5">
+                            <label htmlFor="ceiling-height-slider" className={labelText}>
+                              Ceiling Height
+                            </label>
+                            {isMyRoomReadOnly && (
+                              <span
+                                data-testid="ceiling-height-readonly-badge"
+                                className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md border text-[9px] font-semibold ${
+                                  isDark
+                                    ? 'bg-white/8 border-white/15 text-zinc-300'
+                                    : 'bg-stone-100 border-stone-300 text-stone-600'
+                                }`}
+                              >
+                                <Lock className="w-2.5 h-2.5" aria-hidden="true" />
+                                <span>Read-only</span>
+                              </span>
+                            )}
+                          </div>
                           <div
                             className={`inline-flex items-center gap-0.5 p-0.5 rounded-lg ${segTrack}`}
                             role="group"
@@ -648,16 +703,21 @@ export function BottomControlDock({
                                 aria-label="Ceiling height feet"
                                 data-testid="ceiling-feet-input"
                                 type="number"
+                                readOnly={isMyRoomReadOnly}
+                                disabled={isMyRoomReadOnly}
                                 min={7}
                                 max={14}
                                 value={ceilingImperial.feet}
                                 onChange={(e) => {
+                                  if (isMyRoomReadOnly) return;
                                   const ft = Math.max(7, Math.min(14, Number(e.target.value) || 7));
                                   onChangeConfig({
                                     ceilingHeightCm: feetAndInchesToCm(ft, ceilingImperial.inches),
                                   });
                                 }}
-                                className={`w-full rounded-lg border px-2.5 py-1.5 pr-7 font-mono text-xs font-semibold tabular-nums outline-none ${inputGlass}`}
+                                className={`w-full rounded-lg border px-2.5 py-1.5 pr-7 font-mono text-xs font-semibold tabular-nums outline-none ${inputGlass} ${
+                                  isMyRoomReadOnly ? 'opacity-65 cursor-not-allowed' : ''
+                                }`}
                               />
                               <span className={`pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-[10px] ${mutedText}`}>
                                 ft
@@ -668,16 +728,21 @@ export function BottomControlDock({
                                 aria-label="Ceiling height inches"
                                 data-testid="ceiling-inches-input"
                                 type="number"
+                                readOnly={isMyRoomReadOnly}
+                                disabled={isMyRoomReadOnly}
                                 min={0}
                                 max={11}
                                 value={ceilingImperial.inches}
                                 onChange={(e) => {
+                                  if (isMyRoomReadOnly) return;
                                   const inc = Math.max(0, Math.min(11, Number(e.target.value) || 0));
                                   onChangeConfig({
                                     ceilingHeightCm: feetAndInchesToCm(ceilingImperial.feet, inc),
                                   });
                                 }}
-                                className={`w-full rounded-lg border px-2.5 py-1.5 pr-7 font-mono text-xs font-semibold tabular-nums outline-none ${inputGlass}`}
+                                className={`w-full rounded-lg border px-2.5 py-1.5 pr-7 font-mono text-xs font-semibold tabular-nums outline-none ${inputGlass} ${
+                                  isMyRoomReadOnly ? 'opacity-65 cursor-not-allowed' : ''
+                                }`}
                               />
                               <span className={`pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-[10px] ${mutedText}`}>
                                 in
@@ -690,16 +755,21 @@ export function BottomControlDock({
                               aria-label="Ceiling height millimeters"
                               data-testid="ceiling-mm-input"
                               type="number"
+                              readOnly={isMyRoomReadOnly}
+                              disabled={isMyRoomReadOnly}
                               min={MIN_CEILING_HEIGHT_CM * 10}
                               max={MAX_CEILING_HEIGHT_CM * 10}
                               step={10}
                               value={ceilingMm}
                               onChange={(e) => {
+                                if (isMyRoomReadOnly) return;
                                 const rawMm = Number(e.target.value);
                                 if (!Number.isFinite(rawMm)) return;
                                 onChangeConfig({ ceilingHeightCm: Math.round(rawMm / 10) });
                               }}
-                              className={`w-full rounded-lg border px-2.5 py-1.5 pr-9 font-mono text-xs font-semibold tabular-nums outline-none ${inputGlass}`}
+                              className={`w-full rounded-lg border px-2.5 py-1.5 pr-9 font-mono text-xs font-semibold tabular-nums outline-none ${inputGlass} ${
+                                isMyRoomReadOnly ? 'opacity-65 cursor-not-allowed' : ''
+                              }`}
                             />
                             <span className={`pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-[10px] ${mutedText}`}>
                               mm
@@ -711,12 +781,16 @@ export function BottomControlDock({
                           id="ceiling-height-slider"
                           data-testid="ceiling-height-slider"
                           type="range"
+                          disabled={isMyRoomReadOnly}
                           min={MIN_CEILING_HEIGHT_CM}
                           max={MAX_CEILING_HEIGHT_CM}
                           step={1}
                           value={config.ceilingHeightCm}
-                          onChange={(e) => onChangeConfig({ ceilingHeightCm: Number(e.target.value) })}
-                          className="axis-slider w-full"
+                          onChange={(e) => {
+                            if (isMyRoomReadOnly) return;
+                            onChangeConfig({ ceilingHeightCm: Number(e.target.value) });
+                          }}
+                          className={`axis-slider w-full ${isMyRoomReadOnly ? 'opacity-45 cursor-not-allowed' : ''}`}
                         />
 
                         <div className={`flex items-center justify-between text-[10px] font-mono tabular-nums ${mutedText}`}>
@@ -937,28 +1011,44 @@ export function BottomControlDock({
                           )}
                         </div>
 
-                        {/* Auto-Matched X-POLE PX Kit Summary */}
+                        {/* What's Included (X-Joint + Official Always-Included Hardware) */}
                         <div
-                          className={`rounded-xl border p-2 space-y-1 ${
+                          className={`rounded-xl border p-2 space-y-1.5 ${
                             !activeResolution.available
                               ? 'border-amber-400/55 bg-amber-500/15'
                               : subCardGlass
                           }`}
-                          data-testid="auto-selected-xpole-card"
+                          data-testid="pole-whats-included"
                         >
                           <div className="flex items-center justify-between gap-2">
-                            <span className="text-[11px] font-bold truncate" data-testid="matched-part-id">
+                            <span className="text-[10.5px] font-bold tracking-tight">
+                              What&apos;s Included
+                            </span>
+                            <span
+                              className={`font-mono text-[10px] font-semibold tabular-nums truncate ${accentText}`}
+                              data-testid="matched-part-id"
+                            >
                               {activeResolution.part.id}
                             </span>
-                            <span className={`font-mono text-xs font-bold tabular-nums shrink-0 ${accentText}`} data-testid="matched-part-price">
-                              {activeResolution.available
-                                ? formatUsdExact(activeResolution.unitPriceUsd)
-                                : 'N/A'}
-                            </span>
                           </div>
-                          <div className={`text-[10px] font-mono tabular-nums truncate ${mutedText}`}>
-                            {activeResolution.part.heightMinMm}–{activeResolution.part.heightMaxMm} mm ·{' '}
-                            {activeResolution.includedHardware.join(' + ')}
+                          <div className="flex flex-wrap gap-1" aria-label="Included X-POLE hardware">
+                            {whatsIncludedItems.map((item) => (
+                              <span
+                                key={item}
+                                className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border text-[9.5px] font-semibold whitespace-nowrap ${
+                                  item === 'X-Joint'
+                                    ? isDark
+                                      ? 'bg-violet-500/20 border-violet-300/40 text-violet-200'
+                                      : 'bg-violet-50 border-violet-300 text-violet-800'
+                                    : isDark
+                                      ? 'bg-white/[0.06] border-white/12 text-zinc-200'
+                                      : 'bg-white/80 border-stone-900/12 text-stone-700'
+                                }`}
+                              >
+                                <CheckCircle2 className="w-2.5 h-2.5 shrink-0 opacity-85" aria-hidden="true" />
+                                <span>{item}</span>
+                              </span>
+                            ))}
                           </div>
                           {!activeResolution.available && activeResolution.availableFinishesAtHeight.length > 0 && (
                             <div className="flex flex-wrap items-center gap-1 pt-0.5">
@@ -978,7 +1068,7 @@ export function BottomControlDock({
                         </div>
                       </div>
 
-                      {/* Col 2: Official 5 X-POLE Finishes */}
+                      {/* Col 2: Official 5 X-POLE Finishes (No prices shown on finish cards) */}
                       <div className={`space-y-2 md:border-l md:pl-4 ${dividerClass}`}>
                         <div className="flex items-center justify-between gap-2">
                           <span className={labelText}>Finish · {activePole.label}</span>
@@ -1014,7 +1104,7 @@ export function BottomControlDock({
                                 data-testid={`finish-option-${fid}`}
                                 onClick={() => onChangeActivePole({ finish: fid })}
                                 aria-pressed={selected}
-                                className={`rounded-xl border px-2 py-1.5 flex items-center gap-1.5 text-left min-w-0 overflow-hidden ${
+                                className={`rounded-xl border px-2 py-2 flex items-center gap-1.5 text-left min-w-0 overflow-hidden ${
                                   selected ? glassBtnActive : glassBtnIdle
                                 } ${!fRes.available ? 'opacity-60' : ''}`}
                               >
@@ -1026,13 +1116,15 @@ export function BottomControlDock({
                                     selected ? 'ring-violet-300' : isDark ? 'ring-white/25' : 'ring-black/15'
                                   }`}
                                 />
-                                <span className="min-w-0 flex-1">
+                                <span className="min-w-0 flex-1 flex items-center justify-between gap-1">
                                   <span className="block text-[10.5px] font-semibold leading-tight truncate">
                                     {fid === 'powder' ? 'Powder' : spec.shortName}
                                   </span>
-                                  <span className={`block font-mono text-[9.5px] tabular-nums leading-tight truncate ${mutedText}`}>
-                                    {fRes.available ? formatUsdExact(fRes.unitPriceUsd) : 'N/A'}
-                                  </span>
+                                  {!fRes.available && (
+                                    <span className={`font-mono text-[9px] shrink-0 ${mutedText}`}>
+                                      N/A
+                                    </span>
+                                  )}
                                 </span>
                               </button>
                             );
@@ -1072,7 +1164,7 @@ export function BottomControlDock({
                         )}
                       </div>
 
-                      {/* Col 3: Diameter, Spin/Static, Mount & Pole Height */}
+                      {/* Col 3: Diameter, Spin/Static, Fixed Mount & Pole Height */}
                       <div className={`space-y-2 md:border-l md:pl-4 ${dividerClass}`}>
                         <div className="flex items-center justify-between gap-1.5">
                           <div className={`inline-flex items-center gap-0.5 p-0.5 rounded-lg ${segTrack}`} role="group" aria-label="Pole diameter">
@@ -1092,9 +1184,8 @@ export function BottomControlDock({
                             ))}
                           </div>
 
-                          <div className={`inline-flex items-center gap-0.5 p-0.5 rounded-lg ${segTrack}`} role="group" aria-label="Mount type">
+                          <div className={`inline-flex items-center gap-0.5 p-0.5 rounded-lg ${segTrack}`} role="group" aria-label="Pole type">
                             {MOUNT_ORDER.map((mid) => {
-                              const m = BASE_MOUNTS[mid];
                               const selected = config.mount === mid;
                               return (
                                 <button
@@ -1103,11 +1194,11 @@ export function BottomControlDock({
                                   data-testid={`mount-${mid}-button`}
                                   onClick={() => onChangeConfig({ mount: mid })}
                                   aria-pressed={selected}
-                                  className={`px-2 py-1 text-[10.5px] font-semibold rounded-md ${
+                                  className={`px-2.5 py-1 text-[10.5px] font-semibold rounded-md ${
                                     selected ? segActive : segIdle
                                   }`}
                                 >
-                                  {mid === 'permanent-ceiling' ? 'Fixed' : m.shortName}
+                                  Fixed
                                 </button>
                               );
                             })}
@@ -1128,9 +1219,24 @@ export function BottomControlDock({
 
                         <div className="space-y-1">
                           <div className="flex items-center justify-between gap-2">
-                            <label htmlFor="pole-height-slider" className={`text-[10.5px] ${mutedText}`}>
-                              {activePoleTag} Height
-                            </label>
+                            <div className="flex items-center gap-1.5">
+                              <label htmlFor="pole-height-slider" className={`text-[10.5px] ${mutedText}`}>
+                                {activePoleTag} Height
+                              </label>
+                              {isMyRoomReadOnly && (
+                                <span
+                                  data-testid="pole-height-readonly-badge"
+                                  className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md border text-[9px] font-semibold ${
+                                    isDark
+                                      ? 'bg-white/8 border-white/15 text-zinc-300'
+                                      : 'bg-stone-100 border-stone-300 text-stone-600'
+                                  }`}
+                                >
+                                  <Lock className="w-2.5 h-2.5" aria-hidden="true" />
+                                  <span>Read-only</span>
+                                </span>
+                              )}
+                            </div>
                             <span className="font-mono text-[10.5px] font-semibold tabular-nums">
                               {formatFeetInches(activePole.heightCm)} · {activePole.heightCm * 10}mm
                             </span>
@@ -1139,12 +1245,16 @@ export function BottomControlDock({
                             id="pole-height-slider"
                             data-testid="pole-height-slider"
                             type="range"
+                            disabled={isMyRoomReadOnly}
                             min={MIN_POLE_HEIGHT_CM}
                             max={maxActivePoleCm}
                             step={1}
                             value={activePole.heightCm}
-                            onChange={(e) => onChangeActivePole({ heightCm: Number(e.target.value) })}
-                            className="axis-slider w-full"
+                            onChange={(e) => {
+                              if (isMyRoomReadOnly) return;
+                              onChangeActivePole({ heightCm: Number(e.target.value) });
+                            }}
+                            className={`axis-slider w-full ${isMyRoomReadOnly ? 'opacity-45 cursor-not-allowed' : ''}`}
                           />
                         </div>
 

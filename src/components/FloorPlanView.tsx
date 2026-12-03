@@ -249,6 +249,8 @@ export function FloorPlanView({
 
       const raw = floorPlanToWorld(sx, sy, config.roomWidthM, config.roomDepthM, planRect);
       const others = poles.filter((p) => p.id !== poleId);
+      const obstacles =
+        config.environment === 'replica' && roomReplica ? roomReplica.objects : [];
       const clamped = clampPolePosition(
         raw.x,
         raw.z,
@@ -256,7 +258,9 @@ export function FloorPlanView({
         config.roomDepthM,
         config.mount,
         others,
-        config.enforceMinClearance
+        config.enforceMinClearance,
+        config.clearanceRadiusM,
+        obstacles
       );
 
       setDragBoundaryHit({
@@ -270,6 +274,9 @@ export function FloorPlanView({
       config.roomDepthM,
       config.mount,
       config.enforceMinClearance,
+      config.clearanceRadiusM,
+      config.environment,
+      roomReplica,
       planRect,
       poles,
       onMovePole,
@@ -363,6 +370,8 @@ export function FloorPlanView({
     e.preventDefault();
     onSelectPole(pole.id);
     const others = poles.filter((p) => p.id !== pole.id);
+    const obstacles =
+      config.environment === 'replica' && roomReplica ? roomReplica.objects : [];
     const clamped = clampPolePosition(
       pole.x + dx,
       pole.z + dz,
@@ -370,7 +379,9 @@ export function FloorPlanView({
       config.roomDepthM,
       config.mount,
       others,
-      config.enforceMinClearance
+      config.enforceMinClearance,
+      config.clearanceRadiusM,
+      obstacles
     );
     onMovePole(pole.id, clamped.x, clamped.z, clamped);
   };

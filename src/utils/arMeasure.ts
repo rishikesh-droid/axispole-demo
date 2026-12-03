@@ -175,16 +175,9 @@ export function calculateARMeasurement(
     ((s.poleX - 0.5) * visibleWidthAtPlaneM).toFixed(2)
   );
 
-  // Determine optimal mount recommendation based on predicted height
-  let recommendedMount: BaseMountId = 'tension';
-  let isWithinTensionRange = true;
-  if (ceilingHeightCm > 335) {
-    recommendedMount = 'permanent-ceiling';
-    isWithinTensionRange = false;
-  } else if (ceilingHeightCm < 225) {
-    recommendedMount = 'permanent-ceiling';
-    isWithinTensionRange = false;
-  }
+  // Use Fixed Ceiling mount consistently across X-POLE Build a Pole
+  const recommendedMount: BaseMountId = 'permanent-ceiling';
+  const isWithinTensionRange = ceilingHeightCm >= 225 && ceilingHeightCm <= 335;
 
   const heightSol = calculateHeightSolution(
     Math.max(225, Math.min(350, ceilingHeightCm)),

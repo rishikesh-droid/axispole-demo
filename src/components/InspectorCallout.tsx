@@ -4,12 +4,9 @@ import {
   Compass,
   Eye,
   EyeOff,
-  Loader2,
-  Minus,
   Move,
   Pause,
   Play,
-  Plus,
   RotateCcw,
   Ruler,
   ShieldCheck,
@@ -27,7 +24,6 @@ import type {
   PoleFinishId,
   PoleInstance,
   PoleRigConfig,
-  ReplicaRenderMode,
   RoomReplicaScene,
   RoomWallViewMode,
   ViewportMode,
@@ -72,13 +68,9 @@ interface InspectorCalloutProps {
   roomReplica: RoomReplicaScene | null;
   showInferredObjects: boolean;
   onToggleInferredObjects: () => void;
-  replicaRenderMode: ReplicaRenderMode;
-  onChangeReplicaRenderMode: (mode: ReplicaRenderMode) => void;
   replicaWallViewMode: RoomWallViewMode;
   onChangeReplicaWallViewMode: (mode: RoomWallViewMode) => void;
   onOpenRoomCapture: () => void;
-  onRefitFourWallLens?: (nextFovDeg: number) => void;
-  isRefittingRoom?: boolean;
   onExitReplica: () => void;
   showReplicaDimensions: boolean;
   onToggleReplicaDimensions: () => void;
@@ -112,13 +104,9 @@ export function InspectorCallout({
   roomReplica,
   showInferredObjects,
   onToggleInferredObjects,
-  replicaRenderMode,
-  onChangeReplicaRenderMode,
   replicaWallViewMode,
   onChangeReplicaWallViewMode,
   onOpenRoomCapture,
-  onRefitFourWallLens,
-  isRefittingRoom = false,
   onExitReplica,
   showReplicaDimensions,
   onToggleReplicaDimensions,
@@ -539,86 +527,6 @@ export function InspectorCallout({
 
                   <span className={`hidden md:inline h-3 w-px shrink-0 ${dividerBg}`} aria-hidden="true" />
 
-                  {/* Render Style: Wireframe | Blueprint | Photo */}
-                  <div
-                    className="inline-flex items-center gap-0.5 rounded-lg border border-white/15 p-0.5"
-                    role="group"
-                    aria-label="Room render style"
-                  >
-                    {(
-                      [
-                        ['wireframe', 'Wireframe'],
-                        ['blueprint', 'Blueprint'],
-                        ['textured', 'Photo'],
-                      ] as [ReplicaRenderMode, string][]
-                    ).map(([modeId, label]) => (
-                      <button
-                        key={modeId}
-                        type="button"
-                        data-testid={`replica-mode-${modeId}`}
-                        onClick={() => onChangeReplicaRenderMode(modeId)}
-                        aria-pressed={replicaRenderMode === modeId}
-                        className={`px-1.5 py-0.5 rounded-md text-[10px] font-semibold whitespace-nowrap transition-colors ${
-                          replicaRenderMode === modeId ? btnActive : btnIdle
-                        }`}
-                      >
-                        {label}
-                      </button>
-                    ))}
-                  </div>
-
-                  {/* Live Corner Fit / Lens FOV Fine Calibration (no recapturing needed) */}
-                  {onRefitFourWallLens && (
-                    <div
-                      className="inline-flex items-center gap-0.5 rounded-lg border border-white/15 px-1 py-0.5"
-                      role="group"
-                      aria-label="Corner Fit lens calibration"
-                      data-testid="corner-fit-controls"
-                    >
-                      <span className={`text-[9.5px] font-semibold px-1 whitespace-nowrap ${mutedClass}`}>
-                        Corner Fit
-                      </span>
-                      <button
-                        type="button"
-                        disabled={isRefittingRoom || (roomReplica.fourWallRoom.lensFovDeg ?? 98) <= 74}
-                        onClick={() =>
-                          onRefitFourWallLens(
-                            Math.max(74, (roomReplica.fourWallRoom?.lensFovDeg ?? 98) - 6)
-                          )
-                        }
-                        aria-label="Tighter corner lens fit"
-                        data-testid="corner-fit-minus"
-                        className={`p-0.5 rounded border disabled:opacity-35 ${btnIdle}`}
-                      >
-                        <Minus className="w-2.5 h-2.5" />
-                      </button>
-                      <span
-                        className="font-mono text-[9.5px] font-bold tabular-nums px-1 min-w-[30px] text-center"
-                        data-testid="corner-fit-value"
-                      >
-                        {isRefittingRoom ? (
-                          <Loader2 className="w-2.5 h-2.5 animate-spin inline" />
-                        ) : (
-                          `${roomReplica.fourWallRoom.lensFovDeg ?? 98}°`
-                        )}
-                      </span>
-                      <button
-                        type="button"
-                        disabled={isRefittingRoom || (roomReplica.fourWallRoom.lensFovDeg ?? 98) >= 118}
-                        onClick={() =>
-                          onRefitFourWallLens(
-                            Math.min(118, (roomReplica.fourWallRoom?.lensFovDeg ?? 98) + 6)
-                          )
-                        }
-                        aria-label="Wider corner lens fit"
-                        data-testid="corner-fit-plus"
-                        className={`p-0.5 rounded border disabled:opacity-35 ${btnIdle}`}
-                      >
-                        <Plus className="w-2.5 h-2.5" />
-                      </button>
-                    </div>
-                  )}
-
                   <button
                     type="button"
                     onClick={onOpenRoomCapture}
@@ -656,29 +564,6 @@ export function InspectorCallout({
                   {roomReplica.depthMesh ? (
                     <>
                       <span className={`h-3 w-px shrink-0 ${dividerBg}`} aria-hidden="true" />
-                      <div className="inline-flex items-center gap-0.5 rounded-lg border border-white/15 p-0.5">
-                        {(
-                          [
-                            ['wireframe', 'Wireframe'],
-                            ['blueprint', 'Blueprint'],
-                            ['textured', 'Photo 3D'],
-                          ] as [ReplicaRenderMode, string][]
-                        ).map(([modeId, label]) => (
-                          <button
-                            key={modeId}
-                            type="button"
-                            data-testid={`replica-mode-${modeId}`}
-                            onClick={() => onChangeReplicaRenderMode(modeId)}
-                            aria-pressed={replicaRenderMode === modeId}
-                            className={`px-1.5 py-0.5 rounded-md text-[10px] font-semibold transition-colors ${
-                              replicaRenderMode === modeId ? btnActive : btnIdle
-                            }`}
-                          >
-                            {label}
-                          </button>
-                        ))}
-                      </div>
-
                       <button
                         type="button"
                         onClick={onToggleReplicaDimensions}

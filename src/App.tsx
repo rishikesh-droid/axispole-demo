@@ -10,7 +10,6 @@ import type {
   PoleFinishId,
   PoleInstance,
   PoleRigConfig,
-  ReplicaRenderMode,
   RoomReplicaScene,
   RoomWallSlotId,
   RoomWallViewMode,
@@ -18,7 +17,6 @@ import type {
   WallCaptureOrientation,
   WallCornerQuad,
 } from './types/pole';
-import { buildFourWallRoomReplica } from './utils/fourWallReconstructor';
 import {
   ASSEMBLY_STEPS,
   canFitAdditionalPole,
@@ -102,7 +100,6 @@ export default function App() {
   const [arUploadedPhotoUrl, setArUploadedPhotoUrl] = useState<string | null>(null);
   const [roomReplica, setRoomReplica] = useState<RoomReplicaScene | null>(null);
   const [showInferredObjects, setShowInferredObjects] = useState(true);
-  const [replicaRenderMode, setReplicaRenderMode] = useState<ReplicaRenderMode>('wireframe');
   const [replicaWallViewMode, setReplicaWallViewMode] = useState<RoomWallViewMode>('full');
   const [showReplicaDimensions, setShowReplicaDimensions] = useState(false);
 
@@ -130,7 +127,6 @@ export default function App() {
     front: null,
     left: null,
   });
-  const [isRefittingRoom, setIsRefittingRoom] = useState(false);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -200,6 +196,11 @@ export default function App() {
     ]
   );
 
+  const activeObstacles = useMemo(
+    () => (config.environment === 'replica' && roomReplica ? roomReplica.objects : []),
+    [config.environment, roomReplica]
+  );
+
   const canAddPole = useMemo(
     () =>
       canFitAdditionalPole(
@@ -207,9 +208,19 @@ export default function App() {
         config.roomWidthM,
         config.roomDepthM,
         config.mount,
-        config.enforceMinClearance
+        config.enforceMinClearance,
+        config.clearanceRadiusM,
+        activeObstacles
       ),
-    [poles, config.roomWidthM, config.roomDepthM, config.mount, config.enforceMinClearance]
+    [
+      poles,
+      config.roomWidthM,
+      config.roomDepthM,
+      config.mount,
+      config.enforceMinClearance,
+      config.clearanceRadiusM,
+      activeObstacles,
+    ]
   );
 
   const activeStepIndex = Math.min(
@@ -219,81 +230,109 @@ export default function App() {
     )
   );
 
-  const handleChangeConfig = useCallback((patch: Partial<PoleRigConfig>) => {
-    soundFx.playDetent();
-    setConfig((prev) => {
-      const nextEnv = patch.environment ?? prev.environment;
-      const nextEnforce = patch.enforceMinClearance ?? prev.enforceMinClearance;
-      // Captured 4-wall room replicas preserve exact calculated rectangular dimensions (even narrow corridors >= 1.5m)
-      const minRoom = nextEnv === 'replica' ? 1.5 : getMinRoomSizeM(nextEnforce);
-      const nextCeilingCm =
-        patch.ceilingHeightCm !== undefined
-          ? Math.max(MIN_CEILING_HEIGHT_CM, Math.min(MAX_CEILING_HEIGHT_CM, Math.round(patch.ceilingHeightCm)))
-          : prev.ceilingHeightCm;
-      const next = {
-        ...prev,
-        ...patch,
-        ceilingHeightCm: nextCeilingCm,
-        enforceMinClearance: nextEnforce,
-        roomWidthM: Math.max(minRoom, patch.roomWidthM ?? prev.roomWidthM),
-        roomDepthM: Math.max(minRoom, patch.roomDepthM ?? prev.roomDepthM),
-      };
+  const handleChangeConfig = useCallback(
+    (patch: Partial<PoleRigConfig>) => {
+      soundFx.playDetent();
+      setConfig((prev) => {
+        const nextEnv = patch.environment ?? prev.environment;
+        const isLockedReplicaEdit =
+          prev.environment === 'replica' && patch.environment === undefined;
 
-      const needsRoomClamp =
-        patch.roomWidthM !== undefined ||
-        patch.roomDepthM !== undefined ||
-        patch.enforceMinClearance !== undefined ||
-        patch.mount !== undefined;
-      const needsCeilingSync =
-        patch.ceilingHeightCm !== undefined && nextCeilingCm !== prev.ceilingHeightCm;
-
-      if (needsRoomClamp || needsCeilingSync) {
-        setPoles((prevPoles) => {
-          let updatedPoles = needsCeilingSync
-            ? reconcilePolesForCeilingHeight(prevPoles, prev.ceilingHeightCm, nextCeilingCm)
-            : prevPoles;
-
-          if (needsRoomClamp) {
-            const placed: PoleInstance[] = [];
-            for (const p of updatedPoles) {
-              const c = clampPolePosition(
-                p.x,
-                p.z,
-                next.roomWidthM,
-                next.roomDepthM,
-                next.mount,
-                placed,
-                next.enforceMinClearance
-              );
-              placed.push({ ...p, x: c.x, z: c.z });
+        const safePatch: Partial<PoleRigConfig> = isLockedReplicaEdit
+          ? {
+              ...patch,
+              roomWidthM: undefined,
+              roomDepthM: undefined,
+              ceilingHeightCm: undefined,
             }
-            updatedPoles = placed;
-          }
-          return updatedPoles;
-        });
-      }
-      return next;
-    });
-  }, []);
+          : patch;
+
+        const nextEnforce = safePatch.enforceMinClearance ?? prev.enforceMinClearance;
+        const nextClearanceRadiusM = safePatch.clearanceRadiusM ?? prev.clearanceRadiusM;
+        // Captured 4-wall room replicas preserve exact calculated rectangular dimensions (even narrow corridors >= 1.5m)
+        const minRoom = nextEnv === 'replica' ? 1.5 : getMinRoomSizeM(nextEnforce);
+        const nextCeilingCm =
+          safePatch.ceilingHeightCm !== undefined
+            ? Math.max(
+                MIN_CEILING_HEIGHT_CM,
+                Math.min(MAX_CEILING_HEIGHT_CM, Math.round(safePatch.ceilingHeightCm))
+              )
+            : prev.ceilingHeightCm;
+        const next = {
+          ...prev,
+          ...safePatch,
+          ceilingHeightCm: nextCeilingCm,
+          enforceMinClearance: nextEnforce,
+          clearanceRadiusM: nextClearanceRadiusM,
+          roomWidthM: Math.max(minRoom, safePatch.roomWidthM ?? prev.roomWidthM),
+          roomDepthM: Math.max(minRoom, safePatch.roomDepthM ?? prev.roomDepthM),
+        };
+
+        const needsRoomClamp =
+          safePatch.roomWidthM !== undefined ||
+          safePatch.roomDepthM !== undefined ||
+          safePatch.enforceMinClearance !== undefined ||
+          safePatch.clearanceRadiusM !== undefined ||
+          safePatch.mount !== undefined ||
+          safePatch.environment !== undefined;
+        const needsCeilingSync =
+          safePatch.ceilingHeightCm !== undefined && nextCeilingCm !== prev.ceilingHeightCm;
+
+        if (needsRoomClamp || needsCeilingSync) {
+          const nextObstacles =
+            next.environment === 'replica' && roomReplica ? roomReplica.objects : [];
+          setPoles((prevPoles) => {
+            let updatedPoles = needsCeilingSync
+              ? reconcilePolesForCeilingHeight(prevPoles, prev.ceilingHeightCm, nextCeilingCm)
+              : prevPoles;
+
+            if (needsRoomClamp) {
+              const placed: PoleInstance[] = [];
+              for (const p of updatedPoles) {
+                const c = clampPolePosition(
+                  p.x,
+                  p.z,
+                  next.roomWidthM,
+                  next.roomDepthM,
+                  next.mount,
+                  placed,
+                  next.enforceMinClearance,
+                  next.clearanceRadiusM,
+                  nextObstacles
+                );
+                placed.push({ ...p, x: c.x, z: c.z });
+              }
+              updatedPoles = placed;
+            }
+            return updatedPoles;
+          });
+        }
+        return next;
+      });
+    },
+    [roomReplica]
+  );
 
   const handleChangePoleById = useCallback(
     (poleId: string, patch: Partial<PoleInstance>) => {
       soundFx.playDetent();
+      const lockPoleHeight = config.environment === 'replica' && Boolean(roomReplica);
       setPoles((prev) =>
         prev.map((p) => {
           if (p.id !== poleId) return p;
+          const nextHeight =
+            !lockPoleHeight && patch.heightCm !== undefined
+              ? clampPoleHeightCm(patch.heightCm, config.ceilingHeightCm)
+              : p.heightCm;
           return {
             ...p,
             ...patch,
-            heightCm:
-              patch.heightCm !== undefined
-                ? clampPoleHeightCm(patch.heightCm, config.ceilingHeightCm)
-                : p.heightCm,
+            heightCm: nextHeight,
           };
         })
       );
     },
-    [config.ceilingHeightCm]
+    [config.ceilingHeightCm, config.environment, roomReplica]
   );
 
   const handleChangeActivePole = useCallback(
@@ -318,7 +357,9 @@ export default function App() {
         config.enforceMinClearance,
         config.ceilingHeightCm,
         config.mount,
-        preferredPos
+        preferredPos,
+        config.clearanceRadiusM,
+        activeObstacles
       );
       if (!newPole) return;
       soundFx.playMetalSeat();
@@ -337,6 +378,8 @@ export default function App() {
       config.enforceMinClearance,
       config.ceilingHeightCm,
       config.mount,
+      config.clearanceRadiusM,
+      activeObstacles,
       viewportMode,
     ]
   );
@@ -382,13 +425,22 @@ export default function App() {
           config.roomDepthM,
           config.mount,
           others,
-          config.enforceMinClearance
+          config.enforceMinClearance,
+          config.clearanceRadiusM,
+          activeObstacles
         );
         setLastClamp(c);
         return prev.map((p) => (p.id === poleId ? { ...p, x: c.x, z: c.z } : p));
       });
     },
-    [config.mount, config.roomWidthM, config.roomDepthM, config.enforceMinClearance]
+    [
+      config.mount,
+      config.roomWidthM,
+      config.roomDepthM,
+      config.enforceMinClearance,
+      config.clearanceRadiusM,
+      activeObstacles,
+    ]
   );
 
   const handleCenterActivePole = useCallback(() => {
@@ -509,7 +561,6 @@ export default function App() {
     (replica: RoomReplicaScene) => {
       soundFx.playMetalSeat();
       setRoomReplica(replica);
-      setReplicaRenderMode('textured');
       setReplicaWallViewMode('full');
       setShowReplicaDimensions(false);
       setCaptureRoomOpen(false);
@@ -521,7 +572,9 @@ export default function App() {
       }
 
       const clampedHeightCm = Math.max(214, Math.min(434, Math.round(replica.ceilingHeightCm)));
-      const needsCompactClearance = replica.roomWidthM < 3.0 || replica.roomDepthM < 3.0;
+      const minSpanForClearance = Math.max(3.66, config.clearanceRadiusM * 2);
+      const needsCompactClearance =
+        replica.roomWidthM < minSpanForClearance || replica.roomDepthM < minSpanForClearance;
       handleChangeConfig({
         environment: 'replica',
         roomWidthM: replica.roomWidthM,
@@ -537,44 +590,7 @@ export default function App() {
         )
       );
     },
-    [activePoleId, handleChangeConfig]
-  );
-
-  const handleRefitFourWallLens = useCallback(
-    async (nextFovDeg: number) => {
-      if (isRefittingRoom) return;
-      if (
-        !capturedWallPhotos.back ||
-        !capturedWallPhotos.right ||
-        !capturedWallPhotos.front ||
-        !capturedWallPhotos.left
-      ) {
-        return;
-      }
-      soundFx.playDetent();
-      setIsRefittingRoom(true);
-      try {
-        const refitted = await buildFourWallRoomReplica(
-          capturedWallPhotos,
-          config.ceilingHeightCm,
-          {
-            orientations: capturedWallOrientations,
-            cornerQuads: capturedWallQuads,
-            lensFovDegOverride: nextFovDeg,
-          }
-        );
-        setRoomReplica(refitted);
-      } finally {
-        setIsRefittingRoom(false);
-      }
-    },
-    [
-      isRefittingRoom,
-      capturedWallPhotos,
-      capturedWallOrientations,
-      capturedWallQuads,
-      config.ceilingHeightCm,
-    ]
+    [activePoleId, config.clearanceRadiusM, handleChangeConfig]
   );
 
   const acquireArCameraStream = useCallback(async () => {
@@ -815,7 +831,7 @@ export default function App() {
             arPartialFloorPoints={arPartialFloorPoints}
             roomReplica={roomReplica}
             showInferredObjects={showInferredObjects}
-            replicaRenderMode={replicaRenderMode}
+            replicaRenderMode="textured"
             replicaWallViewMode={replicaWallViewMode}
             showReplicaDimensions={showReplicaDimensions}
             paused={viewportMode === 'floor-plan' && !arCameraActive}
@@ -991,11 +1007,6 @@ export default function App() {
                 soundFx.playDetent();
                 setShowInferredObjects((v) => !v);
               }}
-              replicaRenderMode={replicaRenderMode}
-              onChangeReplicaRenderMode={(mode) => {
-                soundFx.playDetent();
-                setReplicaRenderMode(mode);
-              }}
               replicaWallViewMode={replicaWallViewMode}
               onChangeReplicaWallViewMode={(mode) => {
                 soundFx.playDetent();
@@ -1005,8 +1016,6 @@ export default function App() {
                 soundFx.playDetent();
                 setCaptureRoomOpen(true);
               }}
-              onRefitFourWallLens={handleRefitFourWallLens}
-              isRefittingRoom={isRefittingRoom}
               onExitReplica={() => {
                 soundFx.playDetent();
                 handleChangeConfig({ environment: 'studio' });
@@ -1060,6 +1069,7 @@ export default function App() {
         menu={contextMenu}
         config={activeRigConfig}
         poles={poles}
+        roomReplica={roomReplica}
         canAddPole={canAddPole}
         viewportMode={viewportMode}
         moveMode={moveMode}

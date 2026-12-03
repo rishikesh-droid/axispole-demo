@@ -6,7 +6,7 @@ import {
   DEFAULT_AR_MARKERS,
 } from './arMeasure.ts';
 
-test('calculateARMeasurement predicts realistic residential ceiling height and tension mount', () => {
+test('calculateARMeasurement predicts realistic residential ceiling height and permanent-ceiling mount', () => {
   const res = calculateARMeasurement(
     {
       ...DEFAULT_AR_MARKERS,
@@ -25,7 +25,7 @@ test('calculateARMeasurement predicts realistic residential ceiling height and t
     res.ceilingHeightCm >= 250 && res.ceilingHeightCm <= 305,
     `Unexpected ceiling height ${res.ceilingHeightCm}cm`
   );
-  assert.equal(res.recommendedMount, 'tension');
+  assert.equal(res.recommendedMount, 'permanent-ceiling');
   assert.equal(res.isWithinTensionRange, true);
   assert.ok(res.roomWidthM >= 3.0 && res.roomWidthM <= 7.0);
   assert.ok(res.roomDepthM >= 3.0 && res.roomDepthM <= 7.0);
