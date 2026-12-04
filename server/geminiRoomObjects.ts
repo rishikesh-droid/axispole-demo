@@ -69,7 +69,19 @@ const ALLOWED_TYPES = [
   'fitness-mat',
 ];
 
-const MODEL_CANDIDATES = ['gemini-4-hydrogen', 'gemini-2.5-flash'] as const;
+const MODEL_CANDIDATES = ['gemini-4-hydrogen', 'gemini-3.1-flash-lite', 'gemini-2.5-flash'] as const;
+type ModelCandidate = (typeof MODEL_CANDIDATES)[number];
+let cachedWorkingModel: ModelCandidate | null = null;
+
+function getThinkingConfigForModel(model: ModelCandidate): Record<string, unknown> {
+  if (model === 'gemini-4-hydrogen') {
+    return { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } };
+  }
+  if (model === 'gemini-3.1-flash-lite') {
+    return { thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } };
+  }
+  return { thinkingConfig: { thinkingBudget: 0 } };
+}
 
 function parseDataUrl(dataUrl: string): { mimeType: string; data: string } | null {
   const match = /^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/.exec(dataUrl.trim());
@@ -96,7 +108,7 @@ function getAiClient(): GoogleGenAI {
   });
 }
 
-async function generateWithRetry<T>(fn: () => Promise<T>, maxRetries = 2): Promise<T> {
+async function generateWithRetry<T>(fn: () => Promise<T>, maxRetries = 1): Promise<T> {
   let lastErr: unknown;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     try {
@@ -104,11 +116,11 @@ async function generateWithRetry<T>(fn: () => Promise<T>, maxRetries = 2): Promi
     } catch (err) {
       lastErr = err;
       const msg = err instanceof Error ? err.message : String(err);
-      const isTransient = /429|500|502|503|504|UNAVAILABLE|RESOURCE_EXHAUSTED|timeout/i.test(msg);
+      const isTransient = /500|502|503|504|UNAVAILABLE|timeout/i.test(msg);
       if (!isTransient || attempt === maxRetries) {
         throw err;
       }
-      await new Promise((r) => setTimeout(r, 450 * Math.pow(2, attempt)));
+      await new Promise((r) => setTimeout(r, 400 * Math.pow(2, attempt)));
     }
   }
   throw lastErr;
@@ -255,32 +267,40 @@ export async function detectRoomObjectsWithGemini(
   };
 
   let response: { text?: string } | null = null;
-  let modelUsed: string = MODEL_CANDIDATES[0];
+  let modelUsed: string = cachedWorkingModel ?? MODEL_CANDIDATES[0];
   let lastModelErr: unknown = null;
 
-  for (const candidate of MODEL_CANDIDATES) {
+  const orderedCandidates: ModelCandidate[] = cachedWorkingModel
+    ? [cachedWorkingModel, ...MODEL_CANDIDATES.filter((m) => m !== cachedWorkingModel)]
+    : [...MODEL_CANDIDATES];
+
+  for (const candidate of orderedCandidates) {
     modelUsed = candidate;
     try {
-      const useThinking = candidate === 'gemini-4-hydrogen';
       response = await generateWithRetry(() =>
         ai.models.generateContent({
           model: candidate,
           contents: { parts },
           config: {
-            ...(useThinking ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } : {}),
+            ...getThinkingConfigForModel(candidate),
             responseMimeType: 'application/json',
             responseSchema,
           },
         })
       );
+      cachedWorkingModel = candidate;
       lastModelErr = null;
       break;
     } catch (err) {
       lastModelErr = err;
       const msg = err instanceof Error ? err.message : String(err);
-      const isModelNotFound = /404|NOT_FOUND|not found|not supported|invalid model/i.test(msg);
-      if (!isModelNotFound) {
+      const canFallback =
+        /404|NOT_FOUND|not found|not supported|invalid model|429|RESOURCE_EXHAUSTED/i.test(msg);
+      if (!canFallback) {
         throw err;
+      }
+      if (cachedWorkingModel === candidate) {
+        cachedWorkingModel = null;
       }
     }
   }
@@ -418,13 +438,16 @@ export async function detectWallCornersWithGemini(
   };
 
   let response: { text?: string } | null = null;
-  let modelUsed: string = MODEL_CANDIDATES[0];
+  let modelUsed: string = cachedWorkingModel ?? MODEL_CANDIDATES[0];
   let lastModelErr: unknown = null;
 
-  for (const candidate of MODEL_CANDIDATES) {
+  const orderedCandidates: ModelCandidate[] = cachedWorkingModel
+    ? [cachedWorkingModel, ...MODEL_CANDIDATES.filter((m) => m !== cachedWorkingModel)]
+    : [...MODEL_CANDIDATES];
+
+  for (const candidate of orderedCandidates) {
     modelUsed = candidate;
     try {
-      const useThinking = candidate === 'gemini-4-hydrogen';
       response = await generateWithRetry(() =>
         ai.models.generateContent({
           model: candidate,
@@ -440,20 +463,25 @@ export async function detectWallCornersWithGemini(
             ],
           },
           config: {
-            ...(useThinking ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } : {}),
+            ...getThinkingConfigForModel(candidate),
             responseMimeType: 'application/json',
             responseSchema,
           },
         })
       );
+      cachedWorkingModel = candidate;
       lastModelErr = null;
       break;
     } catch (err) {
       lastModelErr = err;
       const msg = err instanceof Error ? err.message : String(err);
-      const isModelNotFound = /404|NOT_FOUND|not found|not supported|invalid model/i.test(msg);
-      if (!isModelNotFound) {
+      const canFallback =
+        /404|NOT_FOUND|not found|not supported|invalid model|429|RESOURCE_EXHAUSTED/i.test(msg);
+      if (!canFallback) {
         throw err;
+      }
+      if (cachedWorkingModel === candidate) {
+        cachedWorkingModel = null;
       }
     }
   }

@@ -3,10 +3,10 @@
   "outputDirectory": "dist",
   "functions": {
     "api/room/detect-objects.ts": {
-      "maxDuration": 30
+      "maxDuration": 60
     },
     "api/room/detect-wall-corners.ts": {
-      "maxDuration": 20
+      "maxDuration": 30
     }
   },
   "rewrites": [

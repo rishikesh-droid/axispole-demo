@@ -905,7 +905,7 @@ export async function refineWallCornerQuadWithAi(
     const img = await loadImageElement(dataUrl);
     const naturalW = img.naturalWidth || 640;
     const naturalH = img.naturalHeight || 480;
-    const maxDim = 640;
+    const maxDim = 512;
     const scale = Math.min(1, maxDim / Math.max(naturalW, naturalH));
     const dw = Math.max(120, Math.round(naturalW * scale));
     const dh = Math.max(96, Math.round(naturalH * scale));
@@ -915,14 +915,14 @@ export async function refineWallCornerQuadWithAi(
     const ctx = canvas.getContext('2d');
     if (ctx) {
       ctx.drawImage(img, 0, 0, dw, dh);
-      compactDataUrl = canvas.toDataURL('image/jpeg', 0.8);
+      compactDataUrl = canvas.toDataURL('image/jpeg', 0.75);
     }
   } catch {
     return null;
   }
 
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 14_000);
+  const timeout = setTimeout(() => controller.abort(), 20_000);
   try {
     const res = await fetch('/api/room/detect-wall-corners', {
       method: 'POST',
@@ -1090,7 +1090,7 @@ async function requestAiRoomObjects(payload: {
     return { ok: false, error: 'AI object detection unavailable in this environment.' };
   }
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 28_000);
+  const timeout = setTimeout(() => controller.abort(), 45_000);
   try {
     const res = await fetch('/api/room/detect-objects', {
       method: 'POST',
@@ -1357,7 +1357,7 @@ export async function buildMultiWallRoomReplica(
     // Send real uploaded photos (unwarped source buffers preserve furniture silhouettes near floor/walls)
     const realSrc = loadedBySlot[edge.id];
     if (realSrc) {
-      const compactUrl = encodeScaledJpegForVision(realSrc.rgba, realSrc.width, realSrc.height, 560, 0.78);
+      const compactUrl = encodeScaledJpegForVision(realSrc.rgba, realSrc.width, realSrc.height, 448, 0.72);
       if (compactUrl) {
         visionWallPayloads.push({
           wallIndex: edge.wallIndex,

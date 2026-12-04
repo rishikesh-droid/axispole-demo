@@ -302,7 +302,7 @@ export function RoomCaptureModal({
       : null;
 
   const runCvCornerDetection = useCallback(
-    async (slot: AnyWallSlotId, dataUrl: string) => {
+    async (slot: AnyWallSlotId, dataUrl: string, withAi = false) => {
       const gen = (cornerDetectGenRef.current[slot] ?? 0) + 1;
       cornerDetectGenRef.current[slot] = gen;
       detectingSlotsRef.current.add(slot);
@@ -315,12 +315,15 @@ export function RoomCaptureModal({
         onChangeCornerQuads((prev) => ({ ...prev, [slot]: quad }));
         setWallAspects((prev) => ({ ...prev, [slot]: aspectRatio }));
 
-        // Phase 2: Live Gemini Vision architectural wall & ceiling seam refinement (gracefully skipped if unconfigured)
-        const wallTitle = getWallSlotDescriptor(slot, wallCount).title;
-        const aiQuad = await refineWallCornerQuadWithAi(dataUrl, wallTitle);
-        if (aiQuad && cornerDetectGenRef.current[slot] === gen) {
-          onChangeCornerQuads((prev) => ({ ...prev, [slot]: aiQuad }));
-          setAiCornerLockedSlots((prev) => ({ ...prev, [slot]: true }));
+        // Phase 2 (on-demand via Auto AI+CV button): Gemini Vision architectural corner lock
+        // Keeps free-tier Gemini RPM quota free during batch upload for Build 3D Room object detection.
+        if (withAi) {
+          const wallTitle = getWallSlotDescriptor(slot, wallCount).title;
+          const aiQuad = await refineWallCornerQuadWithAi(dataUrl, wallTitle);
+          if (aiQuad && cornerDetectGenRef.current[slot] === gen) {
+            onChangeCornerQuads((prev) => ({ ...prev, [slot]: aiQuad }));
+            setAiCornerLockedSlots((prev) => ({ ...prev, [slot]: true }));
+          }
         }
       } catch {
         // Fallback handled inside buildMultiWallRoomReplica
@@ -747,22 +750,9 @@ export function RoomCaptureModal({
         }
         return merged;
       });
-
-      // Phase 2: Refine wall & ceiling corners via Gemini Vision in parallel without blocking pins
-      await Promise.all(
-        updatedSlots.map(async ({ slot, url }) => {
-          try {
-            const wallTitle = getWallSlotDescriptor(slot, wallCount).title;
-            const aiQuad = await refineWallCornerQuadWithAi(url, wallTitle);
-            if (aiQuad && cornerDetectGenRef.current[slot] === batchGens[slot]) {
-              onChangeCornerQuads((prev) => ({ ...prev, [slot]: aiQuad }));
-              setAiCornerLockedSlots((prev) => ({ ...prev, [slot]: true }));
-            }
-          } finally {
-            detectingSlotsRef.current.delete(slot);
-          }
-        })
-      );
+      for (const { slot } of updatedSlots) {
+        detectingSlotsRef.current.delete(slot);
+      }
       if (detectingSlotsRef.current.size === 0) {
         setIsDetectingCorners(false);
       }
@@ -1072,10 +1062,10 @@ export function RoomCaptureModal({
                       </button>
                       <button
                         type="button"
-                        onClick={() => void runCvCornerDetection(activeSlot, activePhoto)}
+                        onClick={() => void runCvCornerDetection(activeSlot, activePhoto, true)}
                         disabled={isDetectingCorners}
                         data-testid="auto-cv-corners-btn"
-                        title="Re-run high-accuracy AI + CV wall & ceiling corner detection on this wall"
+                        title="Run high-accuracy Gemini AI + CV wall & ceiling corner lock on this wall"
                         className="px-2 py-1 rounded-lg bg-white/10 hover:bg-white/20 disabled:opacity-60 border border-emerald-400/40 text-emerald-200 text-[10.5px] font-semibold inline-flex items-center gap-1 transition-colors whitespace-nowrap"
                       >
                         {isDetectingCorners ? (
