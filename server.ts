@@ -1,6 +1,11 @@
+import 'dotenv/config';
 import express, { type Request, type Response } from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import {
+  detectRoomObjectsWithGemini,
+  type RoomObjectDetectionRequest,
+} from './server/geminiRoomObjects';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -11,12 +16,46 @@ const IS_PROD = process.env.NODE_ENV === 'production' || process.argv.includes('
 async function startServer(): Promise<void> {
   const app = express();
   app.disable('x-powered-by');
+  app.use(express.json({ limit: '15mb' }));
 
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({
       ok: true,
-      mode: 'on-device-vision',
+      mode: 'hybrid-gemini-vision',
+      geminiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
     });
+  });
+
+  app.post('/api/room/detect-objects', async (req: Request, res: Response) => {
+    try {
+      const payload = req.body as RoomObjectDetectionRequest;
+      const result = await detectRoomObjectsWithGemini(payload);
+      res.json(result);
+    } catch (err) {
+      const status =
+        typeof (err as { statusCode?: number; status?: number })?.statusCode === 'number'
+          ? (err as { statusCode: number }).statusCode
+          : typeof (err as { status?: number })?.status === 'number'
+            ? (err as { status: number }).status
+            : 500;
+      const message =
+        err instanceof Error
+          ? err.message
+          : 'Failed to detect 3D room objects via Gemini Vision.';
+      if (status === 503) {
+        res.status(200).json({
+          ok: false,
+          configured: false,
+          objects: [],
+          error: message,
+        });
+        return;
+      }
+      res.status(status >= 400 && status < 600 ? status : 500).json({
+        ok: false,
+        error: message,
+      });
+    }
   });
 
   if (!IS_PROD) {

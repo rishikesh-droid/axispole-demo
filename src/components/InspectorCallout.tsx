@@ -8,12 +8,14 @@ import {
   Pause,
   Play,
   RotateCcw,
+  RotateCw,
   Ruler,
   ShieldCheck,
   ShieldOff,
   Sparkles,
   StepBack,
   StepForward,
+  Upload,
   Wrench,
   X,
 } from 'lucide-react';
@@ -36,6 +38,7 @@ import {
   POLE_FINISHES,
 } from '../utils/poleConfig';
 import { ROOM_WALL_VIEW_OPTIONS } from '../utils/fourWallReconstructor';
+import { formatGlbDisplayName } from '../utils/glbRoomImport';
 import {
   formatUsdExact,
   resolveXPoleConfiguration,
@@ -71,6 +74,8 @@ interface InspectorCalloutProps {
   replicaWallViewMode: RoomWallViewMode;
   onChangeReplicaWallViewMode: (mode: RoomWallViewMode) => void;
   onOpenRoomCapture: () => void;
+  onRotateGlbRoom: () => void;
+  onReplaceGlbRoom: () => void;
   onExitReplica: () => void;
   showReplicaDimensions: boolean;
   onToggleReplicaDimensions: () => void;
@@ -107,6 +112,8 @@ export function InspectorCallout({
   replicaWallViewMode,
   onChangeReplicaWallViewMode,
   onOpenRoomCapture,
+  onRotateGlbRoom,
+  onReplaceGlbRoom,
   onExitReplica,
   showReplicaDimensions,
   onToggleReplicaDimensions,
@@ -481,11 +488,70 @@ export function InspectorCallout({
               className={`rounded-2xl border px-3 py-1.5 backdrop-blur-2xl backdrop-saturate-150 max-w-full ${surfaceClass}`}
               data-testid="room-replica-hud"
             >
-              {roomReplica.fourWallRoom ? (
+              {roomReplica.glbRoom ? (
+                <div className="flex flex-wrap items-center justify-center gap-1.5 sm:gap-2 text-[11px]">
+                  <span
+                    className={`inline-flex items-center gap-1 font-semibold whitespace-nowrap ${accentTextClass}`}
+                    title={`${roomReplica.glbRoom.fileName} (${roomReplica.glbRoom.meshCount} meshes · auto-scaled from ${roomReplica.glbRoom.detectedUnit})`}
+                  >
+                    <Box className="w-3 h-3 shrink-0" aria-hidden="true" />
+                    <span data-testid="hud-glb-label">
+                      My Room (.glb) · {formatGlbDisplayName(roomReplica.glbRoom.fileName)}
+                    </span>
+                  </span>
+
+                  <span className={`hidden sm:inline h-3 w-px shrink-0 ${dividerBg}`} aria-hidden="true" />
+
+                  <button
+                    type="button"
+                    onClick={onRotateGlbRoom}
+                    data-testid="hud-glb-rotate-btn"
+                    title="Rotate imported room 90° clockwise"
+                    className={`px-2 py-0.5 rounded-md border text-[10px] font-semibold inline-flex items-center gap-1 whitespace-nowrap shrink-0 ${btnIdle}`}
+                  >
+                    <RotateCw className="w-2.5 h-2.5" aria-hidden="true" />
+                    <span>Rotate 90°</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={onReplaceGlbRoom}
+                    data-testid="hud-glb-replace-btn"
+                    title="Import a different .glb or .gltf 3D room file"
+                    className={`px-2 py-0.5 rounded-md border text-[10px] font-semibold inline-flex items-center gap-1 whitespace-nowrap shrink-0 ${btnIdle}`}
+                  >
+                    <Upload className="w-2.5 h-2.5" aria-hidden="true" />
+                    <span>Replace .glb</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={onExitReplica}
+                    data-testid="hud-exit-replica"
+                    title="Switch back to Studio backdrop"
+                    className={`p-0.5 rounded-md transition-colors shrink-0 ${
+                      isDark ? 'hover:bg-white/10 text-zinc-300' : 'hover:bg-stone-200 text-stone-600'
+                    }`}
+                    aria-label="Return to Studio backdrop"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              ) : roomReplica.fourWallRoom ? (
                 <div className="flex flex-wrap items-center justify-center gap-1.5 sm:gap-2 text-[11px]">
                   <span className={`inline-flex items-center gap-1 font-semibold whitespace-nowrap ${accentTextClass}`}>
                     <Box className="w-3 h-3 shrink-0" aria-hidden="true" />
-                    <span>My Room (4 Walls)</span>
+                    <span data-testid="hud-room-wall-label">
+                      {(() => {
+                        const totalWalls = roomReplica.fourWallRoom.wallCount ?? 4;
+                        const sampleCount = roomReplica.fourWallRoom.sampleWallCount ?? 0;
+                        const realCount = roomReplica.fourWallRoom.capturedCount;
+                        if (sampleCount > 0) {
+                          return `My Room (${realCount}/${totalWalls} · ${sampleCount} Sample)`;
+                        }
+                        return `My Room (${totalWalls} Walls)`;
+                      })()}
+                    </span>
                   </span>
 
                   {roomReplica.fourWallRoom.compassAligned && (
@@ -499,9 +565,41 @@ export function InspectorCallout({
                     </span>
                   )}
 
+                  {roomReplica.objects.length > 0 ? (
+                    <button
+                      type="button"
+                      onClick={onToggleInferredObjects}
+                      data-testid="hud-toggle-objects"
+                      aria-pressed={showInferredObjects}
+                      title="Show or hide AI-detected 3D room furniture & objects"
+                      className={`px-2 py-0.5 rounded-md border text-[10px] font-semibold inline-flex items-center gap-1 whitespace-nowrap shrink-0 ${
+                        showInferredObjects ? btnActive : btnIdle
+                      }`}
+                    >
+                      {showInferredObjects ? (
+                        <Eye className="w-2.5 h-2.5" aria-hidden="true" />
+                      ) : (
+                        <EyeOff className="w-2.5 h-2.5" aria-hidden="true" />
+                      )}
+                      <span>3D Objects ({roomReplica.objects.length})</span>
+                    </button>
+                  ) : roomReplica.fourWallRoom.aiObjectDetectionStatus?.error ? (
+                    <span
+                      className={`px-1.5 py-0.5 rounded-md border text-[9.5px] font-medium whitespace-nowrap ${
+                        isDark
+                          ? 'border-white/12 bg-white/[0.04] text-zinc-400'
+                          : 'border-stone-300 bg-stone-100 text-stone-600'
+                      }`}
+                      title={roomReplica.fourWallRoom.aiObjectDetectionStatus.error}
+                      data-testid="hud-objects-status"
+                    >
+                      AI Objects: Off
+                    </span>
+                  ) : null}
+
                   <span className={`hidden sm:inline h-3 w-px shrink-0 ${dividerBg}`} aria-hidden="true" />
 
-                  {/* 4-Wall Cutaway View Modes: Full Room | From Front | Back + Left | Back + Right */}
+                  {/* Room Wall Cutaway View Modes: Full Room | From Front | Front + Left | Front + Right */}
                   <div
                     className="inline-flex items-center gap-0.5 rounded-lg border border-white/15 p-0.5"
                     role="group"

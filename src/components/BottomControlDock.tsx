@@ -10,6 +10,7 @@ import {
   Download,
   FileText,
   Lamp,
+  Loader2,
   Lock,
   LogIn,
   Move,
@@ -21,6 +22,7 @@ import {
   Sun,
   Sunset,
   Trash2,
+  Upload,
   Video,
   Volume2,
   VolumeX,
@@ -91,7 +93,11 @@ interface BottomControlDockProps {
   arCameraActive: boolean;
   onStartArCamera: () => void;
   onOpenRoomCapture: () => void;
+  onTriggerImportGlb: () => void;
+  isImportingGlb?: boolean;
   hasRoomReplica: boolean;
+  hasGlbRoomReplica?: boolean;
+  roomReplicaWallCount?: number;
   onOpenModal: (modal: ModalId) => void;
   compareMode: boolean;
   onToggleCompareMode: () => void;
@@ -149,7 +155,11 @@ export function BottomControlDock({
   arCameraActive,
   onStartArCamera,
   onOpenRoomCapture,
+  onTriggerImportGlb,
+  isImportingGlb = false,
   hasRoomReplica,
+  hasGlbRoomReplica = false,
+  roomReplicaWallCount = 4,
   onOpenModal,
   compareMode,
   onToggleCompareMode,
@@ -421,14 +431,39 @@ export function BottomControlDock({
                 type="button"
                 onClick={onOpenRoomCapture}
                 data-testid="dock-capture-room-button"
-                title="Capture Your Room (4 Wall Photos -> 3D Wireframe)"
+                title="Capture Your Room (Wall Photos -> 3D Room)"
                 aria-label="Capture Your Room"
                 className={`min-h-[30px] sm:min-h-[32px] px-2 sm:px-2.5 py-1 rounded-xl border text-[11px] font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
-                  config.environment === 'replica' && hasRoomReplica ? glassBtnActive : glassBtnIdle
+                  config.environment === 'replica' && hasRoomReplica && !hasGlbRoomReplica
+                    ? glassBtnActive
+                    : glassBtnIdle
                 }`}
               >
                 <Scan className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                 <span className="hidden md:inline">Capture Room</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={onTriggerImportGlb}
+                disabled={isImportingGlb}
+                data-testid="import-glb-btn"
+                title="Import a 3D Room Scan (.glb / .gltf from Polycam, Metaroom, World Labs, Blender)"
+                aria-label="Import 3D Room (.glb)"
+                className={`min-h-[30px] sm:min-h-[32px] px-2 sm:px-2.5 py-1 rounded-xl border text-[11px] font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
+                  config.environment === 'replica' && hasGlbRoomReplica
+                    ? glassBtnActive
+                    : glassBtnIdle
+                } ${isImportingGlb ? 'opacity-70 cursor-wait' : ''}`}
+              >
+                {isImportingGlb ? (
+                  <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin" aria-hidden="true" />
+                ) : (
+                  <Upload className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                )}
+                <span className="hidden md:inline">
+                  {isImportingGlb ? 'Loading…' : 'Import GLB'}
+                </span>
               </button>
 
               <button
@@ -918,11 +953,30 @@ export function BottomControlDock({
                               type="button"
                               onClick={onOpenRoomCapture}
                               data-testid="room-tab-capture-button"
-                              title="Capture 4 photos of your room walls"
+                              title={`Capture photos for your ${roomReplicaWallCount}-wall room`}
                               className={`px-2 py-1 rounded-lg border text-[10px] font-semibold inline-flex items-center gap-1 whitespace-nowrap shrink-0 ${glassBtnIdle}`}
                             >
                               <Scan className="w-3 h-3 shrink-0" aria-hidden="true" />
-                              <span>{hasRoomReplica ? '4 Walls' : 'Capture'}</span>
+                              <span>{hasRoomReplica && !hasGlbRoomReplica ? `${roomReplicaWallCount} Walls` : 'Capture'}</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={onTriggerImportGlb}
+                              disabled={isImportingGlb}
+                              data-testid="room-tab-import-glb-btn"
+                              title="Import a 3D Room (.glb / .gltf)"
+                              className={`px-2 py-1 rounded-lg border text-[10px] font-semibold inline-flex items-center gap-1 whitespace-nowrap shrink-0 ${
+                                config.environment === 'replica' && hasGlbRoomReplica
+                                  ? glassBtnActive
+                                  : glassBtnIdle
+                              }`}
+                            >
+                              {isImportingGlb ? (
+                                <Loader2 className="w-3 h-3 shrink-0 animate-spin" aria-hidden="true" />
+                              ) : (
+                                <Upload className="w-3 h-3 shrink-0" aria-hidden="true" />
+                              )}
+                              <span>GLB</span>
                             </button>
                           </div>
                         )}

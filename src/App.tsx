@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
+  AnyWallSlotId,
   CameraFocusId,
   CameraMotionMode,
   DockTabId,
@@ -11,7 +12,6 @@ import type {
   PoleInstance,
   PoleRigConfig,
   RoomReplicaScene,
-  RoomWallSlotId,
   RoomWallViewMode,
   ViewportMode,
   WallCaptureOrientation,
@@ -59,6 +59,11 @@ import { Modals } from './components/Modals';
 import { ARMeasurementOverlay } from './components/ARMeasurementOverlay';
 import { RoomCaptureModal } from './components/RoomCaptureModal';
 import type { CadFormat } from './three/cadExporter';
+import {
+  clearGlbRoomCache,
+  importGlbRoomFile,
+  rotateGlbRoomScene,
+} from './utils/glbRoomImport';
 
 export default function App() {
   const [config, setConfig] = useState<PoleRigConfig>(DEFAULT_CONFIG);
@@ -102,17 +107,23 @@ export default function App() {
   const [showInferredObjects, setShowInferredObjects] = useState(true);
   const [replicaWallViewMode, setReplicaWallViewMode] = useState<RoomWallViewMode>('full');
   const [showReplicaDimensions, setShowReplicaDimensions] = useState(false);
+  const [isImportingGlb, setIsImportingGlb] = useState(false);
+  const [glbImportError, setGlbImportError] = useState<string | null>(null);
+  const glbFileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Separate Lightweight 4-Wall Room Capture State (decoupled from live AR pole camera)
+  // Separate Lightweight Multi-Wall Room Capture State (supports 1..8 photos in 4..8 walled rooms)
   const [captureRoomOpen, setCaptureRoomOpen] = useState(false);
-  const [capturedWallPhotos, setCapturedWallPhotos] = useState<Record<RoomWallSlotId, string | null>>({
+  const [capturedWallCount, setCapturedWallCount] = useState<number>(4);
+  const [capturedWallPhotos, setCapturedWallPhotos] = useState<
+    Partial<Record<AnyWallSlotId, string | null>>
+  >({
     back: null,
     right: null,
     front: null,
     left: null,
   });
   const [capturedWallOrientations, setCapturedWallOrientations] = useState<
-    Record<RoomWallSlotId, WallCaptureOrientation | null>
+    Partial<Record<AnyWallSlotId, WallCaptureOrientation | null>>
   >({
     back: null,
     right: null,
@@ -120,7 +131,7 @@ export default function App() {
     left: null,
   });
   const [capturedWallQuads, setCapturedWallQuads] = useState<
-    Record<RoomWallSlotId, WallCornerQuad | null>
+    Partial<Record<AnyWallSlotId, WallCornerQuad | null>>
   >({
     back: null,
     right: null,
@@ -593,6 +604,51 @@ export default function App() {
     [activePoleId, config.clearanceRadiusM, handleChangeConfig]
   );
 
+  const handleTriggerImportGlb = useCallback(() => {
+    soundFx.playDetent();
+    setGlbImportError(null);
+    if (glbFileInputRef.current) {
+      glbFileInputRef.current.value = '';
+      glbFileInputRef.current.click();
+    }
+  }, []);
+
+  const handleImportGlbChange = useCallback(
+    async (e: React.ChangeEvent<HTMLInputElement>) => {
+      const file = e.target.files?.[0];
+      e.target.value = '';
+      if (!file) return;
+
+      setIsImportingGlb(true);
+      setGlbImportError(null);
+      try {
+        const replica = await importGlbRoomFile(file, config.ceilingHeightCm);
+        handleApplyFourWallRoom(replica);
+      } catch (err) {
+        setGlbImportError(
+          err instanceof Error
+            ? err.message
+            : 'Could not import this .glb file. Please try another 3D room file.'
+        );
+      } finally {
+        setIsImportingGlb(false);
+      }
+    },
+    [config.ceilingHeightCm, handleApplyFourWallRoom]
+  );
+
+  const handleRotateGlbRoom = useCallback(() => {
+    if (!roomReplica?.glbRoom) return;
+    soundFx.playDetent();
+    const rotated = rotateGlbRoomScene(roomReplica, 90);
+    setRoomReplica(rotated);
+    handleChangeConfig({
+      environment: 'replica',
+      roomWidthM: rotated.roomWidthM,
+      roomDepthM: rotated.roomDepthM,
+    });
+  }, [roomReplica, handleChangeConfig]);
+
   const acquireArCameraStream = useCallback(async () => {
     setArCameraError(null);
     if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
@@ -681,6 +737,7 @@ export default function App() {
       if (streamRef.current) {
         streamRef.current.getTracks().forEach((t) => t.stop());
       }
+      clearGlbRoomCache();
     };
   }, []);
 
@@ -735,7 +792,11 @@ export default function App() {
       data-pole-cm={String(activePole.heightCm)}
       data-cushion-placement={activePole.cushionPlacement}
       data-environment={config.environment}
+      data-replica-glb={roomReplica?.glbRoom ? 'true' : 'false'}
+      data-replica-glb-rot={String(roomReplica?.glbRoom?.rotationDeg ?? 0)}
       data-replica-objects={String(roomReplica?.objects.length ?? 0)}
+      data-replica-walls={String(roomReplica?.fourWallRoom?.wallCount ?? 4)}
+      data-replica-sample-walls={String(roomReplica?.fourWallRoom?.sampleWallCount ?? 0)}
       data-wall-view-mode={replicaWallViewMode}
       data-viewport-mode={viewportMode}
       data-dock-collapsed={dockCollapsed ? 'true' : 'false'}
@@ -933,7 +994,11 @@ export default function App() {
             soundFx.playDetent();
             setCaptureRoomOpen(true);
           }}
+          onTriggerImportGlb={handleTriggerImportGlb}
+          isImportingGlb={isImportingGlb}
           hasRoomReplica={Boolean(roomReplica)}
+          hasGlbRoomReplica={Boolean(roomReplica?.glbRoom)}
+          roomReplicaWallCount={roomReplica?.fourWallRoom?.wallCount ?? capturedWallCount}
           onOpenModal={(m) => {
             soundFx.playDetent();
             setActiveModal(m);
@@ -1016,6 +1081,8 @@ export default function App() {
                 soundFx.playDetent();
                 setCaptureRoomOpen(true);
               }}
+              onRotateGlbRoom={handleRotateGlbRoom}
+              onReplaceGlbRoom={handleTriggerImportGlb}
               onExitReplica={() => {
                 soundFx.playDetent();
                 handleChangeConfig({ environment: 'studio' });
@@ -1110,11 +1177,42 @@ export default function App() {
         }}
       />
 
-      {/* Standalone 4-Wall Room Capture Modal (Separate from Live AR Pole Mode) */}
+      {/* Hidden .GLB / .GLTF Room File Picker */}
+      <input
+        ref={glbFileInputRef}
+        type="file"
+        accept=".glb,.gltf,model/gltf-binary,model/gltf+json"
+        onChange={handleImportGlbChange}
+        data-testid="import-glb-file-input"
+        className="hidden"
+      />
+
+      {/* Non-blocking GLB Import Error Toast */}
+      {glbImportError && (
+        <div
+          role="alert"
+          data-testid="glb-import-error"
+          className="fixed top-16 left-1/2 -translate-x-1/2 z-50 max-w-md w-[calc(100%-2rem)] rounded-xl border border-rose-400/45 bg-rose-950/92 text-rose-100 px-3.5 py-2.5 text-xs shadow-2xl flex items-start justify-between gap-3"
+        >
+          <span>{glbImportError}</span>
+          <button
+            type="button"
+            onClick={() => setGlbImportError(null)}
+            aria-label="Dismiss import error"
+            className="text-rose-200 hover:text-white font-bold px-1 shrink-0"
+          >
+            ×
+          </button>
+        </div>
+      )}
+
+      {/* Standalone Multi-Wall Room Capture Modal (1..8 walls with sample wall fallback + AI 3D Objects) */}
       <RoomCaptureModal
         open={captureRoomOpen}
         lighting={config.lighting}
         ceilingHeightCm={config.ceilingHeightCm}
+        wallCount={capturedWallCount}
+        onChangeWallCount={setCapturedWallCount}
         photos={capturedWallPhotos}
         onChangePhotos={setCapturedWallPhotos}
         orientations={capturedWallOrientations}
@@ -1123,6 +1221,7 @@ export default function App() {
         onChangeCornerQuads={setCapturedWallQuads}
         onClose={() => setCaptureRoomOpen(false)}
         onGenerateRoom={handleApplyFourWallRoom}
+        onTriggerImportGlb={handleTriggerImportGlb}
       />
 
       {/* Official X-POLE Request Quote, Wholesale Login & CAD Export Modals */}

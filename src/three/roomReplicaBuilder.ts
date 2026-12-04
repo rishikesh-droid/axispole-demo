@@ -1,7 +1,10 @@
 import * as THREE from 'three';
 import type {
+  AnyWallSlotId,
   FourWallRoomData,
+  GlbRoomData,
   MeasuredRoomObject3D,
+  PolygonWallSegment,
   ReplicaDepthMeshData,
   ReplicaRenderMode,
   RoomArchitecturalFeature,
@@ -11,6 +14,8 @@ import type {
   RoomWallViewMode,
 } from '../types/pole';
 import { getVisibleWallSlots, WALL_SLOT_ORDER } from '../utils/fourWallReconstructor';
+import { isWallSegmentVisibleInViewMode } from '../utils/multiWallGeometry';
+import { getCachedGlbRoomGroup } from '../utils/glbRoomImport';
 
 export interface RoomReplicaRigHandle {
   group: THREE.Group;
@@ -1526,6 +1531,67 @@ function buildDepthWireframeReplicaGroup(
   return root;
 }
 
+const DECODED_WALL_IMAGE_CACHE = new Map<string, HTMLImageElement>();
+
+/**
+ * Pre-decodes wall texture data URLs before handing the room replica to Three.js
+ * so every wall renders with its full photo/sample texture synchronously on frame 0.
+ */
+export async function prewarmRoomWallImageCache(urls: string[]): Promise<void> {
+  if (typeof Image === 'undefined') return;
+  const unique = Array.from(new Set(urls.filter((u) => Boolean(u) && !DECODED_WALL_IMAGE_CACHE.has(u))));
+  if (unique.length === 0) return;
+
+  await Promise.all(
+    unique.map(
+      (url) =>
+        new Promise<void>((resolve) => {
+          const img = new Image();
+          img.onload = () => {
+            if (DECODED_WALL_IMAGE_CACHE.size >= 32) {
+              const firstKey = DECODED_WALL_IMAGE_CACHE.keys().next().value;
+              if (firstKey) DECODED_WALL_IMAGE_CACHE.delete(firstKey);
+            }
+            DECODED_WALL_IMAGE_CACHE.set(url, img);
+            resolve();
+          };
+          img.onerror = () => resolve();
+          img.src = url;
+        })
+    )
+  );
+}
+
+function makeSolidPlaceholderTexture(hex: string): THREE.DataTexture {
+  const c = new THREE.Color(hex || '#e6e8ee');
+  const srgb = { r: 0.9, g: 0.91, b: 0.93 };
+  c.getRGB(srgb, THREE.SRGBColorSpace);
+  const data = new Uint8Array([
+    Math.round(Math.max(0, Math.min(1, srgb.r)) * 255),
+    Math.round(Math.max(0, Math.min(1, srgb.g)) * 255),
+    Math.round(Math.max(0, Math.min(1, srgb.b)) * 255),
+    255,
+  ]);
+  const tex = new THREE.DataTexture(data, 1, 1, THREE.RGBAFormat);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+function createWallTextureFromImage(img: HTMLImageElement, maxAnisotropy: number): THREE.Texture {
+  const tex = new THREE.Texture(img);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.ClampToEdgeWrapping;
+  tex.wrapT = THREE.ClampToEdgeWrapping;
+  const useMipmaps = maxAnisotropy > 1;
+  tex.anisotropy = Math.min(16, Math.max(1, maxAnisotropy));
+  tex.minFilter = useMipmaps ? THREE.LinearMipmapLinearFilter : THREE.LinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.generateMipmaps = useMipmaps;
+  tex.needsUpdate = true;
+  return tex;
+}
+
 function applyAsyncRoomTexture(
   mat: THREE.MeshBasicMaterial,
   texUrl: string,
@@ -1533,23 +1599,41 @@ function applyAsyncRoomTexture(
   onTextureReady?: () => void
 ): void {
   if (!texUrl) return;
-  const img = new Image();
-  img.onload = () => {
-    const tex = new THREE.Texture(img);
-    tex.colorSpace = THREE.SRGBColorSpace;
-    tex.wrapS = THREE.ClampToEdgeWrapping;
-    tex.wrapT = THREE.ClampToEdgeWrapping;
-    tex.anisotropy = Math.min(16, Math.max(1, maxAnisotropy));
-    tex.minFilter = THREE.LinearMipmapLinearFilter;
-    tex.magFilter = THREE.LinearFilter;
-    tex.generateMipmaps = true;
-    tex.needsUpdate = true;
+  const cached = DECODED_WALL_IMAGE_CACHE.get(texUrl);
+  if (cached && cached.naturalWidth > 0 && cached.naturalHeight > 0) {
+    const prevMap = mat.map;
+    const tex = createWallTextureFromImage(cached, maxAnisotropy);
     mat.map = tex;
     mat.color.setHex(0xffffff);
     mat.needsUpdate = true;
+    if (prevMap && prevMap !== tex) {
+      prevMap.dispose();
+    }
+    return;
+  }
+
+  const img = new Image();
+  const commit = () => {
+    if (img.naturalWidth < 1 || img.naturalHeight < 1) return;
+    DECODED_WALL_IMAGE_CACHE.set(texUrl, img);
+    const prevMap = mat.map;
+    const tex = createWallTextureFromImage(img, maxAnisotropy);
+    mat.map = tex;
+    mat.color.setHex(0xffffff);
+    mat.needsUpdate = true;
+    if (prevMap && prevMap !== tex) {
+      prevMap.dispose();
+    }
     onTextureReady?.();
+    if (typeof window !== 'undefined') {
+      window.setTimeout(() => onTextureReady?.(), 40);
+    }
   };
+  img.onload = commit;
   img.src = texUrl;
+  if (img.complete && img.naturalWidth > 0) {
+    commit();
+  }
 }
 
 function buildFourWallWireframeRoomGroup(
@@ -1565,58 +1649,162 @@ function buildFourWallWireframeRoomGroup(
   const W = Math.max(1.5, sceneData.roomWidthM);
   const D = Math.max(1.5, sceneData.roomDepthM);
   const H = Math.max(2.1, sceneData.ceilingHeightCm / 100);
+  const halfW = W * 0.5;
+  const halfD = D * 0.5;
   const isBp = renderMode === 'blueprint';
   const isTextured = renderMode === 'textured';
 
   const lineColor = isBp ? 0x38bdf8 : 0x1e293b;
   const strongLineColor = isBp ? 0x7dd3fc : 0x0f172a;
 
-  // 1. Clean Neutral Architectural Floor Plane grounded at Y = 0 (no distorted floor photo judging)
+  const polygonVertices =
+    fourWallRoom.polygonVertices && fourWallRoom.polygonVertices.length >= 4
+      ? fourWallRoom.polygonVertices
+      : [
+          { x: -halfW, z: -halfD },
+          { x: halfW, z: -halfD },
+          { x: halfW, z: halfD },
+          { x: -halfW, z: halfD },
+        ];
+  const isPolygonRoom = polygonVertices.length > 4;
+
+  // 1. Floor Plane / N-Sided Floor Polygon grounded at Y = 0 (receives shadows from pole & 3D objects)
   const floorGroup = new THREE.Group();
   floorGroup.name = 'Replica_FourWallFloor';
-  const halfW = W * 0.5;
-  const halfD = D * 0.5;
 
-  const baseGeo = new THREE.PlaneGeometry(W + 0.02, D + 0.02);
-  baseGeo.rotateX(-Math.PI / 2);
-  const baseMat = new THREE.MeshBasicMaterial({
-    color: isBp
-      ? 0x091020
-      : isTextured
-        ? new THREE.Color('#dfe2e7')
-        : 0xfbfcfd,
-    polygonOffset: true,
-    polygonOffsetFactor: 3,
-    polygonOffsetUnits: 3,
-  });
+  let baseGeo: THREE.BufferGeometry;
+  if (isPolygonRoom) {
+    const floorShape = new THREE.Shape();
+    polygonVertices.forEach((v, idx) => {
+      if (idx === 0) floorShape.moveTo(v.x, -v.z);
+      else floorShape.lineTo(v.x, -v.z);
+    });
+    floorShape.closePath();
+    baseGeo = new THREE.ShapeGeometry(floorShape);
+    baseGeo.rotateX(-Math.PI / 2);
+  } else {
+    baseGeo = new THREE.PlaneGeometry(W + 0.02, D + 0.02);
+    baseGeo.rotateX(-Math.PI / 2);
+  }
+
+  const floorTint = new THREE.Color(sceneData.floorColor || '#d4d8e0').lerp(
+    new THREE.Color(isPolygonRoom ? '#cfd5df' : '#dfe2e7'),
+    isPolygonRoom ? 0.35 : 0.28
+  );
+  const baseMat = isTextured
+    ? new THREE.MeshStandardMaterial({
+        color: floorTint,
+        roughness: 0.86,
+        metalness: 0.02,
+        polygonOffset: true,
+        polygonOffsetFactor: 3,
+        polygonOffsetUnits: 3,
+      })
+    : new THREE.MeshBasicMaterial({
+        color: isBp ? 0x091020 : 0xfbfcfd,
+        polygonOffset: true,
+        polygonOffsetFactor: 3,
+        polygonOffsetUnits: 3,
+      });
   const basePlane = new THREE.Mesh(baseGeo, baseMat);
   basePlane.position.set(0, 0, 0);
+  basePlane.receiveShadow = true;
   floorGroup.add(basePlane);
 
-  const tileSize = 0.65;
-  const gridVerts: number[] = [];
-  for (let x = -halfW + tileSize; x < halfW - 0.05; x += tileSize) {
-    gridVerts.push(x, 0.002, -halfD, x, 0.002, halfD);
+  // Subtle architectural tile grid (supports both rectangular and N-sided convex polygon rooms)
+  if (!isPolygonRoom) {
+    const tileSize = 0.65;
+    const gridVerts: number[] = [];
+    for (let x = -halfW + tileSize; x < halfW - 0.05; x += tileSize) {
+      gridVerts.push(x, 0.002, -halfD, x, 0.002, halfD);
+    }
+    for (let z = -halfD + tileSize; z < halfD - 0.05; z += tileSize) {
+      gridVerts.push(-halfW, 0.002, z, halfW, 0.002, z);
+    }
+    const gridGeo = new THREE.BufferGeometry();
+    gridGeo.setAttribute('position', new THREE.Float32BufferAttribute(gridVerts, 3));
+    const gridLines = new THREE.LineSegments(
+      gridGeo,
+      new THREE.LineBasicMaterial({
+        color: isBp ? 0x38bdf8 : 0x64748b,
+        transparent: true,
+        opacity: isTextured ? 0.12 : isBp ? 0.22 : 0.16,
+        depthWrite: false,
+      })
+    );
+    gridLines.renderOrder = 3;
+    floorGroup.add(gridLines);
+  } else {
+    const polyBorderVerts: number[] = [];
+    const tileSize = 0.65;
+    const polyGridVerts: number[] = [];
+    for (let i = 0; i < polygonVertices.length; i++) {
+      const a = polygonVertices[i];
+      const b = polygonVertices[(i + 1) % polygonVertices.length];
+      polyBorderVerts.push(a.x, 0.003, a.z, b.x, 0.003, b.z);
+    }
+    // Clip subtle floor grid lines cleanly to the convex N-sided floor polygon
+    for (let x = -halfW + tileSize; x < halfW - 0.05; x += tileSize) {
+      const zs: number[] = [];
+      for (let i = 0; i < polygonVertices.length; i++) {
+        const a = polygonVertices[i];
+        const b = polygonVertices[(i + 1) % polygonVertices.length];
+        if ((a.x <= x && b.x > x) || (b.x <= x && a.x > x)) {
+          const t = (x - a.x) / (b.x - a.x);
+          zs.push(a.z + t * (b.z - a.z));
+        }
+      }
+      if (zs.length >= 2) {
+        zs.sort((u, v) => u - v);
+        polyGridVerts.push(x, 0.002, zs[0], x, 0.002, zs[zs.length - 1]);
+      }
+    }
+    for (let z = -halfD + tileSize; z < halfD - 0.05; z += tileSize) {
+      const xs: number[] = [];
+      for (let i = 0; i < polygonVertices.length; i++) {
+        const a = polygonVertices[i];
+        const b = polygonVertices[(i + 1) % polygonVertices.length];
+        if ((a.z <= z && b.z > z) || (b.z <= z && a.z > z)) {
+          const t = (z - a.z) / (b.z - a.z);
+          xs.push(a.x + t * (b.x - a.x));
+        }
+      }
+      if (xs.length >= 2) {
+        xs.sort((u, v) => u - v);
+        polyGridVerts.push(xs[0], 0.002, z, xs[xs.length - 1], 0.002, z);
+      }
+    }
+    if (polyGridVerts.length > 0) {
+      const polyGridGeo = new THREE.BufferGeometry();
+      polyGridGeo.setAttribute('position', new THREE.Float32BufferAttribute(polyGridVerts, 3));
+      const polyGridLines = new THREE.LineSegments(
+        polyGridGeo,
+        new THREE.LineBasicMaterial({
+          color: isBp ? 0x38bdf8 : 0x475569,
+          transparent: true,
+          opacity: isTextured ? 0.16 : isBp ? 0.24 : 0.18,
+          depthWrite: false,
+        })
+      );
+      polyGridLines.renderOrder = 3;
+      floorGroup.add(polyGridLines);
+    }
+    const polyBorderGeo = new THREE.BufferGeometry();
+    polyBorderGeo.setAttribute('position', new THREE.Float32BufferAttribute(polyBorderVerts, 3));
+    floorGroup.add(
+      new THREE.LineSegments(
+        polyBorderGeo,
+        new THREE.LineBasicMaterial({
+          color: strongLineColor,
+          transparent: true,
+          opacity: isTextured ? 0.28 : isBp ? 0.36 : 0.26,
+          depthWrite: false,
+        })
+      )
+    );
   }
-  for (let z = -halfD + tileSize; z < halfD - 0.05; z += tileSize) {
-    gridVerts.push(-halfW, 0.002, z, halfW, 0.002, z);
-  }
-  const gridGeo = new THREE.BufferGeometry();
-  gridGeo.setAttribute('position', new THREE.Float32BufferAttribute(gridVerts, 3));
-  const gridLines = new THREE.LineSegments(
-    gridGeo,
-    new THREE.LineBasicMaterial({
-      color: isBp ? 0x38bdf8 : 0x64748b,
-      transparent: true,
-      opacity: isTextured ? 0.12 : isBp ? 0.22 : 0.16,
-      depthWrite: false,
-    })
-  );
-  gridLines.renderOrder = 3;
-  floorGroup.add(gridLines);
 
-  // Only draw subtle CAD box perimeter outlines in Wireframe/Blueprint — Photo mode flows seamlessly!
-  if (!isTextured) {
+  if (!isTextured && !isPolygonRoom) {
     const floorBorderVerts = [
       -halfW, 0.003, -halfD, halfW, 0.003, -halfD,
       halfW, 0.003, -halfD, halfW, 0.003, halfD,
@@ -1642,8 +1830,21 @@ function buildFourWallWireframeRoomGroup(
   // 2. Clean Architectural Ceiling Soffit (FrontSide facing downward so top-down orbit never blocks view)
   const ceilingGroup = new THREE.Group();
   ceilingGroup.name = 'Replica_FourWallCeiling';
-  const ceilGeo = new THREE.PlaneGeometry(W + 0.02, D + 0.02);
-  ceilGeo.rotateX(Math.PI / 2);
+  let ceilGeo: THREE.BufferGeometry;
+  if (isPolygonRoom) {
+    const ceilShape = new THREE.Shape();
+    polygonVertices.forEach((v, idx) => {
+      if (idx === 0) ceilShape.moveTo(v.x, v.z);
+      else ceilShape.lineTo(v.x, v.z);
+    });
+    ceilShape.closePath();
+    ceilGeo = new THREE.ShapeGeometry(ceilShape);
+    ceilGeo.rotateX(Math.PI / 2);
+  } else {
+    ceilGeo = new THREE.PlaneGeometry(W + 0.02, D + 0.02);
+    ceilGeo.rotateX(Math.PI / 2);
+  }
+
   const ceilTint = new THREE.Color(sceneData.ceilingColor || '#f3f4f6').lerp(
     new THREE.Color(0xf6f7f9),
     0.55
@@ -1660,61 +1861,71 @@ function buildFourWallWireframeRoomGroup(
   const ceilPlane = new THREE.Mesh(ceilGeo, ceilMat);
   ceilPlane.position.set(0, H, 0);
   ceilingGroup.add(ceilPlane);
-
-  if (!isTextured) {
-    const ceilBorderVerts = [
-      -halfW, H, -halfD, halfW, H, -halfD,
-      halfW, H, -halfD, halfW, H, halfD,
-      halfW, H, halfD, -halfW, H, halfD,
-      -halfW, H, halfD, -halfW, H, -halfD,
-    ];
-    const ceilBorderGeo = new THREE.BufferGeometry();
-    ceilBorderGeo.setAttribute('position', new THREE.Float32BufferAttribute(ceilBorderVerts, 3));
-    ceilingGroup.add(
-      new THREE.LineSegments(
-        ceilBorderGeo,
-        new THREE.LineBasicMaterial({
-          color: strongLineColor,
-          transparent: true,
-          opacity: isBp ? 0.36 : 0.26,
-          depthWrite: false,
-        })
-      )
-    );
-  }
   root.add(ceilingGroup);
 
-  // 3. Four Inward-Facing Wall Sub-Groups (FrontSide enables seamless automatic 360° cutaway in Full Room mode)
-  const wallTransforms: Record<
-    RoomWallSlotId,
-    { span: number; pos: [number, number, number]; rotY: number }
-  > = {
-    back: { span: W, pos: [0, H * 0.5, -halfD], rotY: 0 },
-    front: { span: W, pos: [0, H * 0.5, halfD], rotY: Math.PI },
-    left: { span: D, pos: [-halfW, H * 0.5, 0], rotY: Math.PI / 2 },
-    right: { span: D, pos: [halfW, H * 0.5, 0], rotY: -Math.PI / 2 },
-  };
+  // 3. Inward-Facing Wall Sub-Groups (supports 4..8 walls with automatic FrontSide 360° cutaway)
+  const wallSegmentsToRender: PolygonWallSegment[] =
+    fourWallRoom.wallSegments && fourWallRoom.wallSegments.length >= 4
+      ? fourWallRoom.wallSegments
+      : WALL_SLOT_ORDER.map((slot, idx) => {
+          const wallData = fourWallRoom.walls[slot];
+          const tfMap: Record<
+            RoomWallSlotId,
+            { span: number; cx: number; cz: number; nx: number; nz: number; rotY: number }
+          > = {
+            back: { span: W, cx: 0, cz: -halfD, nx: 0, nz: 1, rotY: 0 },
+            front: { span: W, cx: 0, cz: halfD, nx: 0, nz: -1, rotY: Math.PI },
+            left: { span: D, cx: -halfW, cz: 0, nx: 1, nz: 0, rotY: Math.PI / 2 },
+            right: { span: D, cx: halfW, cz: 0, nx: -1, nz: 0, rotY: -Math.PI / 2 },
+          };
+          const tf = tfMap[slot];
+          return {
+            id: slot,
+            wallIndex: idx,
+            label: slot,
+            isSampleWall: !wallData,
+            startX: 0,
+            startZ: 0,
+            endX: 0,
+            endZ: 0,
+            lengthM: tf.span,
+            centerX: tf.cx,
+            centerZ: tf.cz,
+            normalX: tf.nx,
+            normalZ: tf.nz,
+            rotY: tf.rotY,
+            sourceDataUrl: wallData?.sourceDataUrl ?? '',
+            cadWireframeDataUrl: wallData?.cadWireframeDataUrl ?? '',
+            blueprintDataUrl: wallData?.blueprintDataUrl ?? '',
+            dominantHex: wallData?.dominantHex ?? '#e8eaef',
+          };
+        });
 
-  for (const slot of WALL_SLOT_ORDER) {
-    const wallData = fourWallRoom.walls[slot];
-    const tf = wallTransforms[slot];
+  const totalWalls = wallSegmentsToRender.length;
+
+  for (const seg of wallSegmentsToRender) {
     const wallGroup = new THREE.Group();
-    wallGroup.name = `Replica_Wall_${slot}`;
-    wallGroup.userData.wallSlot = slot;
-    wallGroup.position.set(tf.pos[0], tf.pos[1], tf.pos[2]);
-    wallGroup.rotation.y = tf.rotY;
+    wallGroup.name = `Replica_Wall_${seg.id}`;
+    wallGroup.userData.wallSlot = seg.id;
+    wallGroup.userData.wallSegmentMeta = {
+      id: seg.id as AnyWallSlotId,
+      normalX: seg.normalX,
+      normalZ: seg.normalZ,
+      wallCount: totalWalls,
+    };
+    wallGroup.position.set(seg.centerX, H * 0.5, seg.centerZ);
+    wallGroup.rotation.y = seg.rotY;
 
-    const wallGeo = new THREE.PlaneGeometry(tf.span + 0.012, H + 0.012);
-    const texUrl = wallData
-      ? isBp
-        ? wallData.blueprintDataUrl
-        : isTextured
-          ? wallData.sourceDataUrl
-          : wallData.cadWireframeDataUrl
-      : '';
+    const wallGeo = new THREE.PlaneGeometry(seg.lengthM + 0.012, H + 0.012);
+    const texUrl = isBp
+      ? seg.blueprintDataUrl
+      : isTextured
+        ? seg.sourceDataUrl
+        : seg.cadWireframeDataUrl;
 
     const wallMat = new THREE.MeshBasicMaterial({
       color: texUrl ? 0xffffff : isBp ? 0x0f1a2e : 0xf8fafc,
+      map: texUrl ? makeSolidPlaceholderTexture(seg.dominantHex || '#e6e8ee') : null,
       side: THREE.FrontSide,
       polygonOffset: true,
       polygonOffsetFactor: 2,
@@ -1729,9 +1940,8 @@ function buildFourWallWireframeRoomGroup(
     wallPlane.renderOrder = 2;
     wallGroup.add(wallPlane);
 
-    // Delicate architectural drafting frame in Wireframe/Blueprint modes — zero black box lines in Photo mode!
     if (!isTextured) {
-      const hw = tf.span * 0.5;
+      const hw = seg.lengthM * 0.5;
       const hh = H * 0.5;
       const zOff = 0.004;
       const frameVerts = [
@@ -1758,6 +1968,59 @@ function buildFourWallWireframeRoomGroup(
     root.add(wallGroup);
   }
 
+  // 4. AI-Detected 3D Furniture & Room Objects placed inside the room
+  if (sceneData.objects.length > 0) {
+    const objectsGroup = new THREE.Group();
+    objectsGroup.name = 'Replica_DetectedObjects';
+    objectsGroup.userData.isDetectedObjectsGroup = true;
+    for (const obj of sceneData.objects) {
+      objectsGroup.add(buildReplicaObjectMesh(obj, H));
+    }
+    root.add(objectsGroup);
+  }
+
+  return root;
+}
+
+function buildGlbRoomGroup(
+  sceneData: RoomReplicaScene,
+  glbRoom: GlbRoomData
+): THREE.Group {
+  const root = new THREE.Group();
+  root.name = 'Replica_GlbRoom';
+  root.userData.isGlbRoomRoot = true;
+
+  const pivot = new THREE.Group();
+  pivot.name = 'Replica_GlbPivot';
+  pivot.userData.isGlbPivot = true;
+  pivot.rotation.y = THREE.MathUtils.degToRad(glbRoom.rotationDeg);
+
+  const cachedModel = getCachedGlbRoomGroup(glbRoom.id);
+  if (cachedModel) {
+    // Detach safely if previously mounted elsewhere; keep GPU resources owned by GLB_SCENE_CACHE
+    cachedModel.removeFromParent();
+    cachedModel.userData.isSharedGlbAsset = true;
+    cachedModel.scale.setScalar(glbRoom.scaleFactor);
+    cachedModel.position.set(glbRoom.offset[0], glbRoom.offset[1], glbRoom.offset[2]);
+    pivot.add(cachedModel);
+  }
+  root.add(pivot);
+
+  // Subtle shadow-catcher plane flush on floor (Y = 0.002) so pole casts grounded shadow even on unlit baked scans
+  const shadowGeo = new THREE.PlaneGeometry(1, 1);
+  shadowGeo.rotateX(-Math.PI / 2);
+  const shadowMat = new THREE.ShadowMaterial({
+    opacity: 0.18,
+    depthWrite: false,
+  });
+  const shadowPlane = new THREE.Mesh(shadowGeo, shadowMat);
+  shadowPlane.name = 'Replica_GlbFloorShadow';
+  shadowPlane.userData.isGlbShadowPlane = true;
+  shadowPlane.receiveShadow = true;
+  shadowPlane.position.y = 0.002;
+  shadowPlane.scale.set(sceneData.roomWidthM, 1, sceneData.roomDepthM);
+  root.add(shadowPlane);
+
   return root;
 }
 
@@ -1765,6 +2028,18 @@ function disposeGroupChildren(parent: THREE.Group): void {
   while (parent.children.length > 0) {
     const child = parent.children[0];
     parent.remove(child);
+
+    // First detach any shared GLB asset managed by GLB_SCENE_CACHE so its GPU buffers are not disposed mid-session
+    const sharedAssets: THREE.Object3D[] = [];
+    child.traverse((node) => {
+      if (node.userData?.isSharedGlbAsset) {
+        sharedAssets.push(node);
+      }
+    });
+    for (const asset of sharedAssets) {
+      asset.removeFromParent();
+    }
+
     child.traverse((node) => {
       if (
         node instanceof THREE.Mesh ||
@@ -1792,8 +2067,9 @@ function disposeGroupChildren(parent: THREE.Group): void {
 
 /**
  * Manages the 3D Room Replica inside the viewport:
- * - When `sceneData.fourWallRoom` is available (4-Wall Room Capture), renders the 6-face
- *   seamless stitched 3D room (4 walls + floor + ceiling) with O(1) cutaway wall switching.
+ * - When `sceneData.glbRoom` is available (Imported .GLB/.GLTF Room Scan), mounts the normalized 3D mesh.
+ * - When `sceneData.fourWallRoom` is available (Multi-Wall Room Capture), renders the stitched 3D room
+ *   with O(1) cutaway wall switching and AI-detected 3D furniture objects.
  * - When `sceneData.depthMesh` is available, renders the single-view 3D depth-displaced CAD wireframe.
  * - Falls back gracefully to procedural furniture meshes for legacy scenes.
  */
@@ -1822,18 +2098,23 @@ export function createRoomReplicaRig(
       return;
     }
 
-    const hasFourWall = Boolean(sceneData.fourWallRoom);
-    const hasDepthMesh = !hasFourWall && Boolean(sceneData.depthMesh);
+    const hasGlbRoom = Boolean(sceneData.glbRoom);
+    const hasFourWall = !hasGlbRoom && Boolean(sceneData.fourWallRoom);
+    const hasDepthMesh = !hasGlbRoom && !hasFourWall && Boolean(sceneData.depthMesh);
     const featCount = sceneData.architecturalFeatures?.length ?? 0;
-    const nextKey = hasFourWall
-      ? `fourwall|${sceneData.capturedAt}|${renderMode}|${sceneData.roomWidthM.toFixed(2)}|${sceneData.roomDepthM.toFixed(2)}|${sceneData.ceilingHeightCm}|${sceneData.fourWallRoom?.lensFovDeg ?? 0}`
-      : hasDepthMesh
-        ? `depth|${sceneData.capturedAt}|${renderMode}|${sceneData.ceilingHeightCm}|${sceneData.depthMesh!.gridW}x${sceneData.depthMesh!.gridH}`
-        : `proc|${sceneData.capturedAt}|${sceneData.objects.length}|${featCount}|${sceneData.ceilingHeightCm}`;
+    const nextKey = hasGlbRoom
+      ? `glb|${sceneData.glbRoom!.id}`
+      : hasFourWall
+        ? `fourwall|${sceneData.capturedAt}|${renderMode}|${sceneData.roomWidthM.toFixed(2)}|${sceneData.roomDepthM.toFixed(2)}|${sceneData.ceilingHeightCm}|${sceneData.fourWallRoom?.wallCount ?? 4}|${sceneData.objects.length}|${sceneData.fourWallRoom?.lensFovDeg ?? 0}`
+        : hasDepthMesh
+          ? `depth|${sceneData.capturedAt}|${renderMode}|${sceneData.ceilingHeightCm}|${sceneData.depthMesh!.gridW}x${sceneData.depthMesh!.gridH}`
+          : `proc|${sceneData.capturedAt}|${sceneData.objects.length}|${featCount}|${sceneData.ceilingHeightCm}`;
 
     if (builtKey !== nextKey) {
       disposeGroupChildren(group);
-      if (hasFourWall && sceneData.fourWallRoom) {
+      if (hasGlbRoom && sceneData.glbRoom) {
+        group.add(buildGlbRoomGroup(sceneData, sceneData.glbRoom));
+      } else if (hasFourWall && sceneData.fourWallRoom) {
         group.add(
           buildFourWallWireframeRoomGroup(
             sceneData,
@@ -1871,12 +2152,32 @@ export function createRoomReplicaRig(
     const wallVis = hasFourWall ? getVisibleWallSlots(wallViewMode) : null;
 
     for (const child of group.children) {
-      if (hasFourWall && wallVis) {
+      if (hasGlbRoom && sceneData.glbRoom) {
+        child.visible = true;
+        const targetRotY = THREE.MathUtils.degToRad(sceneData.glbRoom.rotationDeg);
+        for (const sub of child.children) {
+          if (sub.userData?.isGlbPivot) {
+            sub.rotation.y = targetRotY;
+          } else if (sub.userData?.isGlbShadowPlane) {
+            sub.scale.set(sceneData.roomWidthM, 1, sceneData.roomDepthM);
+          }
+        }
+      } else if (hasFourWall && wallVis) {
         child.visible = true;
         child.traverse((node) => {
+          const segMeta = node.userData.wallSegmentMeta as
+            | { id: AnyWallSlotId; normalX: number; normalZ: number; wallCount: number }
+            | undefined;
+          if (segMeta) {
+            node.visible = isWallSegmentVisibleInViewMode(segMeta, wallViewMode, segMeta.wallCount);
+            return;
+          }
           const slot = node.userData.wallSlot as RoomWallSlotId | undefined;
           if (slot && slot in wallVis) {
             node.visible = wallVis[slot];
+          }
+          if (node.userData.isDetectedObjectsGroup) {
+            node.visible = showInferred;
           }
         });
       } else if (hasDepthMesh) {

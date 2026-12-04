@@ -663,11 +663,10 @@ export function evaluateWallAlignmentQuality(quad: WallCornerQuad): WallAlignmen
  * Summarizes overall room alignment readiness across all detected/refined walls before processing.
  */
 export function evaluateRoomAlignmentSummary(
-  quads: Partial<Record<RoomWallSlotId, WallCornerQuad | null>>
+  quads: Partial<Record<string, WallCornerQuad | null>>
 ): RoomAlignmentSummary {
   const scores: number[] = [];
-  for (const slot of SLOTS) {
-    const q = quads[slot];
+  for (const q of Object.values(quads)) {
     if (q) {
       scores.push(evaluateWallAlignmentQuality(q).scorePct);
     }

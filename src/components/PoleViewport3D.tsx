@@ -938,8 +938,9 @@ export const PoleViewport3D = forwardRef<PoleViewportHandle, PoleViewport3DProps
             camera.position.z = THREE.MathUtils.lerp(camera.position.z, desiredPosZ, k);
             controls.target.lerp(_camGoalTarget.set(cx, focusPt.y, cz), k);
           } else if (camTransitionActive) {
-            camera.position.lerp(_camGoalPos, 1 - Math.exp(-6.5 * dt));
-            controls.target.lerp(_camGoalTarget, 1 - Math.exp(-6.5 * dt));
+            const camAlpha = isSoftwareGl ? 0.78 : 1 - Math.exp(-6.5 * dt);
+            camera.position.lerp(_camGoalPos, camAlpha);
+            controls.target.lerp(_camGoalTarget, camAlpha);
             if (
               camera.position.distanceTo(_camGoalPos) < 0.015 &&
               controls.target.distanceTo(_camGoalTarget) < 0.015
@@ -1314,7 +1315,9 @@ export const PoleViewport3D = forwardRef<PoleViewportHandle, PoleViewport3DProps
     }, [assemblyProgress, explodedFactor, highlightFasteners, selectedPart, playbackMode, cameraMotion, paused]);
 
     useEffect(() => {
-      if (config.environment !== 'replica' || !roomReplica?.fourWallRoom) return;
+      if (config.environment !== 'replica' || (!roomReplica?.fourWallRoom && !roomReplica?.glbRoom)) {
+        return;
+      }
       const api = sceneApiRef.current;
       if (!api.camera) return;
 
@@ -1326,7 +1329,21 @@ export const PoleViewport3D = forwardRef<PoleViewportHandle, PoleViewport3DProps
         typeof window !== 'undefined' &&
         window.innerWidth < 640 &&
         window.innerHeight > window.innerWidth;
-      const distMult = isPortrait ? 1.48 : 1.08;
+
+      if (roomReplica.glbRoom) {
+        const distMult = isPortrait ? 1.78 : 1.42;
+        const target = new THREE.Vector3(0, H * 0.32, 0);
+        const pos = new THREE.Vector3(
+          Math.max(W * 0.52, maxSpan * 0.42) * distMult,
+          H * 0.86,
+          Math.max(D * 1.12, maxSpan * 1.0) * distMult
+        );
+        api.startCameraTransition(pos, target);
+        return;
+      }
+
+      const isPolygonRoom = (roomReplica.fourWallRoom?.wallCount ?? 4) > 4;
+      const distMult = (isPortrait ? 1.48 : 1.08) * (isPolygonRoom ? 1.24 : 1.0);
       const target = new THREE.Vector3(0, H * 0.44, -D * 0.04);
 
       let pos: THREE.Vector3;
@@ -1360,6 +1377,8 @@ export const PoleViewport3D = forwardRef<PoleViewportHandle, PoleViewport3DProps
       config.ceilingHeightCm,
       roomReplica?.capturedAt,
       roomReplica?.fourWallRoom,
+      roomReplica?.glbRoom?.id,
+      roomReplica?.glbRoom?.rotationDeg,
       replicaWallViewMode,
     ]);
 

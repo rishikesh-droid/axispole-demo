@@ -1079,26 +1079,33 @@ export function createEnvironmentRig(
     }
 
     const isReplica = config.environment === 'replica' && Boolean(roomReplica);
-    const hasFourWallReplica = isReplica && Boolean(roomReplica?.fourWallRoom);
-    const hasDepthMeshReplica = isReplica && Boolean(roomReplica?.depthMesh);
-    const hasCustomReplicaShell = hasFourWallReplica || hasDepthMeshReplica;
+    const hasGlbReplica = isReplica && Boolean(roomReplica?.glbRoom);
+    const hasFourWallReplica = isReplica && !hasGlbReplica && Boolean(roomReplica?.fourWallRoom);
+    const hasDepthMeshReplica = isReplica && !hasGlbReplica && Boolean(roomReplica?.depthMesh);
+    const hasCustomReplicaShell = hasGlbReplica || hasFourWallReplica || hasDepthMeshReplica;
 
     group.visible = true;
     applyLightingPreset(config.environment, config.lighting, H, W, D, renderer);
 
     if (hasCustomReplicaShell) {
       const bgHex =
-        replicaRenderMode === 'blueprint'
-          ? 0x0a1120
-          : replicaRenderMode === 'textured'
-            ? 0xe7e9ee
-            : 0xf4f6f9;
+        hasGlbReplica
+          ? 0xe4e8f0
+          : replicaRenderMode === 'blueprint'
+            ? 0x0a1120
+            : replicaRenderMode === 'textured'
+              ? 0xe7e9ee
+              : 0xf4f6f9;
       scene.background = new THREE.Color(bgHex);
       scene.fog = null;
-      renderer.toneMappingExposure = replicaRenderMode === 'blueprint' ? 1.06 : 1.02;
+      renderer.toneMappingExposure = hasGlbReplica
+        ? 0.94
+        : replicaRenderMode === 'blueprint'
+          ? 1.06
+          : 1.02;
     }
 
-    // Show studio box shell only when NOT rendering a custom 4-wall or depth-mesh CAD room replica
+    // Show studio box shell only when NOT rendering a custom GLB, 4-wall, or depth-mesh room replica
     const showBoxShell = !hasCustomReplicaShell;
     floorMesh.visible = showBoxShell;
     apronMesh.visible = showBoxShell;

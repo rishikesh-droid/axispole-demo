@@ -414,8 +414,23 @@ export function FloorPlanView({
 
   const visibleReplicaObjects = useMemo(() => {
     if (config.environment !== 'replica' || !roomReplica) return [];
+    if (roomReplica.fourWallRoom) {
+      return showInferredObjects ? roomReplica.objects : [];
+    }
     return roomReplica.objects.filter((obj) => showInferredObjects || !obj.inferred);
   }, [config.environment, roomReplica, showInferredObjects]);
+
+  const polygonOutlinePoints = useMemo(() => {
+    const verts =
+      config.environment === 'replica' ? roomReplica?.fourWallRoom?.polygonVertices : undefined;
+    if (!verts || verts.length < 5) return null;
+    return verts
+      .map((v) => {
+        const pt = worldToFloorPlan(v.x, v.z, config.roomWidthM, config.roomDepthM, planRect);
+        return `${pt.sx.toFixed(1)},${pt.sy.toFixed(1)}`;
+      })
+      .join(' ');
+  }, [config.environment, config.roomWidthM, config.roomDepthM, planRect, roomReplica]);
 
   return (
     <div
@@ -449,23 +464,35 @@ export function FloorPlanView({
             <path d="M 0 1 L 10 5 L 0 9 z" fill={isDark ? '#e4e4e7' : '#262626'} />
           </marker>
           <clipPath id="room-interior-clip">
-            <rect
-              x={planRect.x}
-              y={planRect.y}
-              width={planRect.width}
-              height={planRect.height}
-            />
+            {polygonOutlinePoints ? (
+              <polygon points={polygonOutlinePoints} />
+            ) : (
+              <rect
+                x={planRect.x}
+                y={planRect.y}
+                width={planRect.width}
+                height={planRect.height}
+              />
+            )}
           </clipPath>
         </defs>
 
         {/* Room Interior Fill */}
-        <rect
-          x={planRect.x}
-          y={planRect.y}
-          width={planRect.width}
-          height={planRect.height}
-          fill={floorFill}
-        />
+        {polygonOutlinePoints ? (
+          <polygon
+            points={polygonOutlinePoints}
+            fill={floorFill}
+            data-testid="floor-plan-polygon-fill"
+          />
+        ) : (
+          <rect
+            x={planRect.x}
+            y={planRect.y}
+            width={planRect.width}
+            height={planRect.height}
+            fill={floorFill}
+          />
+        )}
 
         {/* Room Interior Architectural Grid + Optional Replica Objects (Clipped to Room) */}
         <g clipPath="url(#room-interior-clip)">
@@ -718,16 +745,27 @@ export function FloorPlanView({
           )}
         </g>
 
-        {/* Architectural Outer Room Walls (Thick crisp walls like reference) */}
-        <rect
-          x={planRect.x}
-          y={planRect.y}
-          width={planRect.width}
-          height={planRect.height}
-          fill="none"
-          stroke={wallStroke}
-          strokeWidth={4.5}
-        />
+        {/* Architectural Outer Room Walls (Thick crisp walls — supports 4-wall rect or 5..8 wall polygon) */}
+        {polygonOutlinePoints ? (
+          <polygon
+            points={polygonOutlinePoints}
+            fill="none"
+            stroke={wallStroke}
+            strokeWidth={4.5}
+            strokeLinejoin="round"
+            data-testid="floor-plan-polygon-walls"
+          />
+        ) : (
+          <rect
+            x={planRect.x}
+            y={planRect.y}
+            width={planRect.width}
+            height={planRect.height}
+            fill="none"
+            stroke={wallStroke}
+            strokeWidth={4.5}
+          />
+        )}
 
         {/* Studio Architectural Wall Markers: Back Mirror Wall (Top) & Accent Slat Wall (Left) */}
         {config.environment === 'studio' && (

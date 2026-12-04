@@ -34,6 +34,10 @@ export type ReplicaRenderMode = 'wireframe' | 'blueprint' | 'textured';
 
 export type RoomWallSlotId = 'back' | 'right' | 'front' | 'left';
 
+export type ExtraWallSlotId = 'wall-5' | 'wall-6' | 'wall-7' | 'wall-8';
+
+export type AnyWallSlotId = RoomWallSlotId | ExtraWallSlotId;
+
 export type RoomWallViewMode = 'full' | 'front-open' | 'back-left' | 'back-right';
 
 export type CameraMotionMode = 'manual' | 'orbit' | 'crane';
@@ -464,6 +468,28 @@ export interface CapturedWallImage {
   cornerQuad?: WallCornerQuad;
 }
 
+export interface PolygonWallSegment {
+  id: AnyWallSlotId;
+  wallIndex: number;
+  label: string;
+  isSampleWall: boolean;
+  startX: number;
+  startZ: number;
+  endX: number;
+  endZ: number;
+  lengthM: number;
+  centerX: number;
+  centerZ: number;
+  normalX: number;
+  normalZ: number;
+  rotY: number;
+  sourceDataUrl: string;
+  cadWireframeDataUrl: string;
+  blueprintDataUrl: string;
+  dominantHex: string;
+  cornerQuad?: WallCornerQuad;
+}
+
 export interface FourWallRoomData {
   walls: Record<RoomWallSlotId, CapturedWallImage | null>;
   capturedCount: number;
@@ -490,6 +516,34 @@ export interface FourWallRoomData {
   cvCornerWarped?: boolean;
   /** Average CV corner detection confidence (0-100) */
   cvAvgConfidence?: number;
+  /** Total walls in this room (4 for rectangular, 5..8 for polygon rooms) */
+  wallCount?: number;
+  /** Count of walls auto-filled with matching architectural sample walls */
+  sampleWallCount?: number;
+  /** Ordered closed 2D floor polygon vertices (clockwise) in meters */
+  polygonVertices?: { x: number; z: number }[];
+  /** Unified ordered wall segments (4..8 walls) including real & sample walls */
+  wallSegments?: PolygonWallSegment[];
+  /** Status of AI 3D object detection for this captured room */
+  aiObjectDetectionStatus?: {
+    engine: 'gemini-vision' | 'none';
+    detectedCount: number;
+    error?: string;
+  };
+}
+
+export interface GlbRoomData {
+  id: string;
+  fileName: string;
+  fileSizeBytes: number;
+  scaleFactor: number;
+  /** Translation applied to raw model before scaling (or after scaling: position = offset) so X/Z are centered and minY rests flush at Y=0 */
+  offset: [number, number, number];
+  rotationDeg: 0 | 90 | 180 | 270;
+  /** Unrotated normalized size in meters [widthX, heightY, depthZ] */
+  rawSizeM: [number, number, number];
+  meshCount: number;
+  detectedUnit: 'm' | 'cm' | 'mm';
 }
 
 export interface RoomReplicaScene {
@@ -519,6 +573,8 @@ export interface RoomReplicaScene {
   previewDataUrl?: string;
   depthMesh?: ReplicaDepthMeshData;
   fourWallRoom?: FourWallRoomData;
+  glbRoom?: GlbRoomData;
 }
+
 
 

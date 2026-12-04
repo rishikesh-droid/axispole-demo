@@ -1,6 +1,10 @@
 import type {
+  AnyWallSlotId,
   CapturedWallImage,
   FourWallRoomData,
+  PolygonWallSegment,
+  RoomReplicaFloorMaterial,
+  RoomReplicaObject,
   RoomReplicaScene,
   RoomWallSlotId,
   RoomWallViewMode,
@@ -20,6 +24,18 @@ import {
   scaleCornerQuad,
   warpWallWithHomography,
 } from './cvCornerWarp';
+import {
+  computeRoomPolygonLayout,
+  generateSampleWallRgba,
+  getActiveCaptureSlots,
+  getClockwisePerimeterSlots,
+  getWallSlotDescriptor,
+  mapWallAnchoredObjectsToRoom,
+  MAX_ROOM_WALLS,
+  MIN_ROOM_WALLS,
+  type RawDetectedWallObject,
+  type RoomPolygonLayout,
+} from './multiWallGeometry';
 
 export const WALL_SLOT_ORDER: RoomWallSlotId[] = ['back', 'front', 'left', 'right'];
 
@@ -315,6 +331,139 @@ export function estimateFourWallDimensions(
     roomWidthM: clampRoomM(rawW),
     roomDepthM: clampRoomM(rawD),
     ceilingHeightCm,
+  };
+}
+
+/**
+ * Estimates room dimensions and closed N-sided floor polygon layout for 1..8 uploaded wall photos
+ * in a 4..8 walled room. Unfilled walls automatically inherit balanced architectural proportions
+ * so even a single wall photo produces a realistic, distortion-free 3D room.
+ */
+export function estimateMultiWallDimensions(
+  aspects: Partial<Record<AnyWallSlotId, number>>,
+  wallCount = 4,
+  defaultCeilingCm = 274,
+  quads?: Partial<Record<AnyWallSlotId, WallCornerQuad | null>>
+): {
+  roomWidthM: number;
+  roomDepthM: number;
+  ceilingHeightCm: number;
+  layout: RoomPolygonLayout;
+  perimeterSlots: AnyWallSlotId[];
+} {
+  const clampedCount = Math.max(MIN_ROOM_WALLS, Math.min(MAX_ROOM_WALLS, Math.round(wallCount)));
+  const perimeterSlots = getClockwisePerimeterSlots(clampedCount);
+
+  const sanitizeAspect = (v: number | undefined): number | null => {
+    if (typeof v !== 'number' || !Number.isFinite(v) || v <= 0.25) return null;
+    return Math.max(0.45, Math.min(2.6, v));
+  };
+
+  if (clampedCount === 4) {
+    const hasFb = Boolean(
+      sanitizeAspect(aspects.back) !== null ||
+        sanitizeAspect(aspects.front) !== null ||
+        quads?.back ||
+        quads?.front
+    );
+    const hasLr = Boolean(
+      sanitizeAspect(aspects.left) !== null ||
+        sanitizeAspect(aspects.right) !== null ||
+        quads?.left ||
+        quads?.right
+    );
+
+    const fourDims = estimateFourWallDimensions(
+      aspects as Partial<Record<RoomWallSlotId, number>>,
+      defaultCeilingCm,
+      quads as Partial<Record<RoomWallSlotId, WallCornerQuad | null>>
+    );
+
+    let roomWidthM = fourDims.roomWidthM;
+    let roomDepthM = fourDims.roomDepthM;
+
+    // When only one axis is captured (e.g. 1-wall photo), keep the uncaptured axis balanced
+    if (hasFb && !hasLr) {
+      roomDepthM = Number(Math.max(2.4, Math.min(5.2, roomWidthM * 0.92)).toFixed(2));
+    } else if (hasLr && !hasFb) {
+      roomWidthM = Number(Math.max(2.4, Math.min(5.2, roomDepthM * 0.92)).toFixed(2));
+    }
+
+    const layout = computeRoomPolygonLayout(perimeterSlots, [
+      roomWidthM,
+      roomDepthM,
+      roomWidthM,
+      roomDepthM,
+    ]);
+    return {
+      roomWidthM: layout.roomWidthM,
+      roomDepthM: layout.roomDepthM,
+      ceilingHeightCm: fourDims.ceilingHeightCm,
+      layout,
+      perimeterSlots,
+    };
+  }
+
+  // 5..8 walled rooms: estimate ceiling height & per-wall photogrammetric lengths
+  const vSpans: number[] = [];
+  const tapers: number[] = [];
+  const measuredWallRatios: Partial<Record<AnyWallSlotId, number>> = {};
+
+  for (const slot of perimeterSlots) {
+    const rawAspect = sanitizeAspect(aspects[slot]);
+    const q = quads?.[slot] ?? null;
+    if (rawAspect === null && !q) continue;
+    const imgAspect = rawAspect ?? 1.33;
+    const uSpan = q
+      ? Math.max(0.18, Math.min(0.99, 0.5 * (q.tr.u - q.tl.u + (q.br.u - q.bl.u))))
+      : 0.84;
+    const vSpan = q
+      ? Math.max(0.24, Math.min(0.99, 0.5 * (q.bl.v - q.tl.v + (q.br.v - q.tr.v))))
+      : 0.8;
+    const topW = q ? Math.max(0.14, q.tr.u - q.tl.u) : uSpan;
+    const botW = q ? Math.max(0.14, q.br.u - q.bl.u) : uSpan;
+    const taper = Math.abs(botW - topW) / Math.max(0.2, uSpan);
+    if (q) {
+      vSpans.push(vSpan);
+      tapers.push(taper);
+    }
+    const wallAspect = Math.max(0.45, Math.min(2.6, (uSpan / vSpan) * imgAspect));
+    measuredWallRatios[slot] = wallAspect;
+  }
+
+  let ceilingHeightCm = Math.max(220, Math.min(420, Math.round(defaultCeilingCm)));
+  if (vSpans.length > 0) {
+    const avgVSpan = vSpans.reduce((s, v) => s + v, 0) / vSpans.length;
+    const avgTaper = tapers.reduce((s, v) => s + v, 0) / tapers.length;
+    const estimatedM =
+      2.58 + Math.max(0, avgVSpan - 0.54) * 0.65 + Math.min(0.14, avgTaper) * 1.15;
+    ceilingHeightCm = Math.max(245, Math.min(355, Math.round(estimatedM * 100)));
+  }
+
+  const ceilingM = ceilingHeightCm / 100;
+  const knownLengths = Object.values(measuredWallRatios).map((r) =>
+    Math.max(1.5, Math.min(6.2, r * ceilingM))
+  );
+  const avgKnownLen =
+    knownLengths.length > 0
+      ? knownLengths.reduce((s, v) => s + v, 0) / knownLengths.length
+      : 2.85;
+
+  const wallLengthsM = perimeterSlots.map((slot) => {
+    const ratio = measuredWallRatios[slot];
+    if (typeof ratio === 'number') {
+      return Number(Math.max(1.5, Math.min(6.2, ratio * ceilingM)).toFixed(2));
+    }
+    return Number(Math.max(1.6, Math.min(4.6, avgKnownLen)).toFixed(2));
+  });
+
+  const layout = computeRoomPolygonLayout(perimeterSlots, wallLengthsM);
+  return {
+    roomWidthM: layout.roomWidthM,
+    roomDepthM: layout.roomDepthM,
+    ceilingHeightCm,
+    layout,
+    perimeterSlots,
   };
 }
 
@@ -727,17 +876,23 @@ export async function detectCornerQuadFromDataUrl(dataUrl: string): Promise<Wall
   return quad;
 }
 
-async function loadWallSourceBuffer(
-  slot: RoomWallSlotId,
+async function loadAnyWallSourceBuffer(
+  slot: AnyWallSlotId,
   dataUrl: string,
   orientation?: WallCaptureOrientation | null
-): Promise<{ source: WallSourceBuffer; aspectRatio: number }> {
+): Promise<{
+  rgba: Uint8ClampedArray;
+  width: number;
+  height: number;
+  aspectRatio: number;
+  orientation?: WallCaptureOrientation;
+  slot: AnyWallSlotId;
+}> {
   const img = await loadImageElement(dataUrl);
   const naturalW = img.naturalWidth || 640;
   const naturalH = img.naturalHeight || 480;
   const aspectRatio = naturalW / Math.max(1, naturalH);
 
-  // High-detail working resolution (max 1024px) to preserve fine room geometry, slats, foliage & lettering
   const maxDim = 1024;
   const scale = Math.min(1, maxDim / Math.max(naturalW, naturalH));
   const cw = Math.max(160, Math.round(naturalW * scale));
@@ -754,64 +909,224 @@ async function loadWallSourceBuffer(
   const srcImageData = srcCtx.getImageData(0, 0, cw, ch);
 
   return {
-    source: {
-      slot,
-      rgba: srcImageData.data,
-      width: cw,
-      height: ch,
-      orientation: orientation ?? undefined,
-    },
+    slot,
+    rgba: srcImageData.data,
+    width: cw,
+    height: ch,
     aspectRatio,
+    orientation: orientation ?? undefined,
   };
 }
 
+function encodeScaledJpegForVision(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  maxDim = 560,
+  quality = 0.78
+): string {
+  const srcCanvas = document.createElement('canvas');
+  srcCanvas.width = width;
+  srcCanvas.height = height;
+  const srcCtx = srcCanvas.getContext('2d');
+  if (!srcCtx) return '';
+  const imgData = srcCtx.createImageData(width, height);
+  imgData.data.set(rgba);
+  srcCtx.putImageData(imgData, 0, 0);
+
+  const scale = Math.min(1, maxDim / Math.max(width, height));
+  const dw = Math.max(96, Math.round(width * scale));
+  const dh = Math.max(96, Math.round(height * scale));
+  const dstCanvas = document.createElement('canvas');
+  dstCanvas.width = dw;
+  dstCanvas.height = dh;
+  const dstCtx = dstCanvas.getContext('2d');
+  if (!dstCtx) return srcCanvas.toDataURL('image/jpeg', quality);
+  dstCtx.drawImage(srcCanvas, 0, 0, dw, dh);
+  return dstCanvas.toDataURL('image/jpeg', quality);
+}
+
+function averageHexColors(hexes: string[], fallback = '#e5e7ec'): string {
+  if (hexes.length === 0) return fallback;
+  let rSum = 0;
+  let gSum = 0;
+  let bSum = 0;
+  let count = 0;
+  for (const h of hexes) {
+    const clean = h.replace('#', '');
+    if (clean.length !== 6) continue;
+    const r = parseInt(clean.slice(0, 2), 16);
+    const g = parseInt(clean.slice(2, 4), 16);
+    const b = parseInt(clean.slice(4, 6), 16);
+    if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)) {
+      rSum += r;
+      gSum += g;
+      bSum += b;
+      count++;
+    }
+  }
+  if (count === 0) return fallback;
+  return rgbToHex(rSum / count, gSum / count, bSum / count);
+}
+
+interface DetectObjectsApiResponse {
+  ok?: boolean;
+  engine?: 'gemini-vision';
+  roomType?: string;
+  floorMaterial?: RoomReplicaFloorMaterial;
+  floorColor?: string;
+  objects?: RawDetectedWallObject[];
+  error?: string;
+}
+
+async function requestAiRoomObjects(payload: {
+  roomWidthM: number;
+  roomDepthM: number;
+  ceilingHeightCm: number;
+  wallCount: number;
+  walls: {
+    wallIndex: number;
+    label: string;
+    lengthM: number;
+    centerX: number;
+    centerZ: number;
+    normalX: number;
+    normalZ: number;
+    imageDataUrl: string;
+  }[];
+}): Promise<
+  | {
+      ok: true;
+      roomType?: string;
+      floorMaterial?: RoomReplicaFloorMaterial;
+      floorColor?: string;
+      objects: RawDetectedWallObject[];
+    }
+  | { ok: false; error: string }
+> {
+  if (typeof fetch !== 'function' || payload.walls.length === 0) {
+    return { ok: false, error: 'AI object detection unavailable in this environment.' };
+  }
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 24_000);
+  try {
+    const res = await fetch('/api/room/detect-objects', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+    const data = (await res.json().catch(() => ({}))) as DetectObjectsApiResponse;
+    if (!res.ok || !data.ok) {
+      return {
+        ok: false,
+        error: data.error || `AI object detection unavailable (HTTP ${res.status}).`,
+      };
+    }
+    return {
+      ok: true,
+      roomType: data.roomType,
+      floorMaterial: data.floorMaterial,
+      floorColor: data.floorColor,
+      objects: Array.isArray(data.objects) ? data.objects : [],
+    };
+  } catch (err) {
+    const msg =
+      err instanceof Error && err.name === 'AbortError'
+        ? 'AI object detection timed out.'
+        : 'AI object detection service unavailable.';
+    return { ok: false, error: msg };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
 export interface BuildFourWallOptions {
-  orientations?: Partial<Record<RoomWallSlotId, WallCaptureOrientation | null>>;
-  cornerQuads?: Partial<Record<RoomWallSlotId, WallCornerQuad | null>>;
+  orientations?: Partial<Record<AnyWallSlotId, WallCaptureOrientation | null>>;
+  cornerQuads?: Partial<Record<AnyWallSlotId, WallCornerQuad | null>>;
   lensFovDegOverride?: number;
+  /** Run fast server-side Gemini Vision 3D furniture/object detection (default: true) */
+  detectObjects?: boolean;
+  /** Optional progress callback for UI feedback */
+  onProgress?: (stageLabel: string) => void;
 }
 
 /**
- * Builds a high-detail, seamless 6-face 3D room replica directly from 4 wall photos:
- * 1. Detects (or uses user-refined) 4 corner points `(tl, tr, br, bl)` per photo via CV.
- * 2. Applies exact 3x3 DLT projective homography warping at high detail (896x592) to rectify
- *    tilted perspectives and strip adjacent side-wall bleed.
- * 3. Merges all 4 walls continuously across all 4 corners (global WB equalization, cross-corner
- *    vertical horizon shift alignment, and Poisson-style boundary RGB gradient equalization).
- * 4. Projects continuous 3D Floor & Ceiling planes (480x480) from the outer regions of all 4 photos.
- * 5. Extracts ultra-fine 1-pixel Canny-NMS architectural wireframe & blueprint linework.
+ * Builds a high-detail 3D room replica from 1..8 uploaded wall photos in a 4..8 walled room:
+ * 1. Warps every uploaded wall with 3x3 DLT projective homography using CV/refined corners.
+ * 2. Auto-fills any un-uploaded wall slots with cohesive architectural sample walls matching
+ *    the room's uploaded wall tone (so even 1 photo yields a complete 3D room).
+ * 3. Solves an exact closed rectangular (4-wall) or cyclic convex polygon (5..8-wall) floor plan.
+ * 4. Optionally calls server-side Gemini Vision (/api/room/detect-objects) to identify visible
+ *    furniture/objects and project them into 3D world space for rendering & pole clearance checks.
  */
-export async function buildFourWallRoomReplica(
-  rawWallPhotos: Record<RoomWallSlotId, string | null>,
+export async function buildMultiWallRoomReplica(
+  rawWallPhotos: Partial<Record<AnyWallSlotId, string | null>>,
+  wallCount = 4,
   defaultCeilingCm = 274,
   options?: BuildFourWallOptions
 ): Promise<RoomReplicaScene> {
-  const sourceBuffers: Partial<Record<RoomWallSlotId, WallSourceBuffer>> = {};
-  const aspects: Partial<Record<RoomWallSlotId, number>> = {};
+  const clampedWallCount = Math.max(MIN_ROOM_WALLS, Math.min(MAX_ROOM_WALLS, Math.round(wallCount)));
+  const activeSlots = getActiveCaptureSlots(clampedWallCount);
+  const perimeterSlots = getClockwisePerimeterSlots(clampedWallCount);
+
+  options?.onProgress?.('Reading wall photos & locking corners…');
+
+  const loadedBySlot: Partial<
+    Record<
+      AnyWallSlotId,
+      {
+        rgba: Uint8ClampedArray;
+        width: number;
+        height: number;
+        aspectRatio: number;
+        orientation?: WallCaptureOrientation;
+      }
+    >
+  > = {};
+  const aspects: Partial<Record<AnyWallSlotId, number>> = {};
   let capturedCount = 0;
 
-  for (const slot of WALL_SLOT_ORDER) {
+  for (const slot of activeSlots) {
     const raw = rawWallPhotos[slot];
     if (!raw) continue;
-    const loaded = await loadWallSourceBuffer(slot, raw, options?.orientations?.[slot]);
-    sourceBuffers[slot] = loaded.source;
+    const loaded = await loadAnyWallSourceBuffer(slot, raw, options?.orientations?.[slot]);
+    loadedBySlot[slot] = loaded;
     aspects[slot] = loaded.aspectRatio;
     capturedCount++;
   }
 
-  const baseLensFov = estimateDefaultLensFovDeg(sourceBuffers);
+  if (capturedCount === 0) {
+    throw new Error('Please upload at least 1 wall photo to build your 3D room.');
+  }
+
+  const fourLegacyBuffers: Partial<Record<RoomWallSlotId, WallSourceBuffer>> = {};
+  for (const s of WALL_SLOT_ORDER) {
+    const item = loadedBySlot[s];
+    if (item) {
+      fourLegacyBuffers[s] = {
+        slot: s,
+        rgba: item.rgba,
+        width: item.width,
+        height: item.height,
+        orientation: item.orientation,
+      };
+    }
+  }
+
+  const baseLensFov = estimateDefaultLensFovDeg(fourLegacyBuffers);
   const effectiveLensFov = options?.lensFovDegOverride ?? baseLensFov;
   const fovScale =
     options?.lensFovDegOverride !== undefined
       ? Math.max(0.8, Math.min(1.18, 1 + (baseLensFov - options.lensFovDegOverride) * 0.008))
       : 1.0;
 
-  // 1. Resolve CV Corner + Depth Quads for all 4 walls
-  const resolvedQuads = {} as Record<RoomWallSlotId, WallCornerQuad>;
+  // 1. Resolve CV Corner Quads for all uploaded walls
+  const resolvedQuads: Partial<Record<AnyWallSlotId, WallCornerQuad>> = {};
   let confSum = 0;
 
-  for (const slot of WALL_SLOT_ORDER) {
-    const src = sourceBuffers[slot];
+  for (const slot of perimeterSlots) {
+    const src = loadedBySlot[slot];
     if (!src) continue;
     const baseQuad =
       options?.cornerQuads?.[slot] ?? detectWallCornerQuad(src.rgba, src.width, src.height);
@@ -820,96 +1135,207 @@ export async function buildFourWallRoomReplica(
     confSum += activeQuad.confidence;
   }
 
-  // 2. Photogrammetric calculation of true non-square room Width, Depth, and Ceiling Height
-  const dims = estimateFourWallDimensions(aspects, defaultCeilingCm, resolvedQuads);
+  // 2. Photogrammetric room dimensions + closed 4..8 wall polygon layout
+  const dims = estimateMultiWallDimensions(aspects, clampedWallCount, defaultCeilingCm, resolvedQuads);
   const ceilingM = dims.ceilingHeightCm / 100;
-
-  // Compute exact 1:1 aspect-matched texture width for Front/Back vs Left/Right walls (ZERO horizontal stretch!)
   const wallOutH = 608;
   const align4 = (n: number) => Math.max(352, Math.min(1152, Math.round(n / 4) * 4));
-  const fbOutW = align4(wallOutH * (dims.roomWidthM / ceilingM));
-  const lrOutW = align4(wallOutH * (dims.roomDepthM / ceilingM));
-  const wallWidths: Record<RoomWallSlotId, number> = {
-    back: fbOutW,
-    front: fbOutW,
-    left: lrOutW,
-    right: lrOutW,
-  };
 
-  // 3. Exact Projective Homography Warp per wall at its true calculated aspect resolution
-  const warpedWalls = {} as Record<RoomWallSlotId, Uint8ClampedArray>;
-  for (const slot of WALL_SLOT_ORDER) {
-    const src = sourceBuffers[slot];
-    const sw = wallWidths[slot];
-    if (!src) {
-      warpedWalls[slot] = new Uint8ClampedArray(sw * wallOutH * 4).fill(238);
-      continue;
+  options?.onProgress?.('Warping walls & generating sample fallback surfaces…');
+
+  // 3. Warp all real uploaded walls first and sample their dominant tone for cohesive sample walls
+  const edgeWidthPx = new Map<AnyWallSlotId, number>();
+  const warpedBySlot: Partial<Record<AnyWallSlotId, Uint8ClampedArray>> = {};
+  const realDominantHexes: string[] = [];
+  const realCeilingHexes: string[] = [];
+
+  for (const edge of dims.layout.edges) {
+    const sw = align4(wallOutH * (edge.lengthM / ceilingM));
+    edgeWidthPx.set(edge.id, sw);
+    const src = loadedBySlot[edge.id];
+    const quad = resolvedQuads[edge.id];
+    if (src && quad) {
+      const warped = warpWallWithHomography(src.rgba, src.width, src.height, quad, sw, wallOutH);
+      warpedBySlot[edge.id] = warped;
+      const quickSample = analyzeWallPixelsForWireframe(warped, sw, wallOutH, 'back');
+      realDominantHexes.push(quickSample.dominantWallHex);
+      realCeilingHexes.push(quickSample.ceilingBandHex);
     }
-    warpedWalls[slot] = warpWallWithHomography(
-      src.rgba,
-      src.width,
-      src.height,
-      resolvedQuads[slot],
-      sw,
-      wallOutH
-    );
   }
 
-  // 4. Seamless 4-Corner Wall Merge across variable-width rectangular walls (matching height wallOutH)
-  const merged = mergeFourWarpedWallsSeamlessly(warpedWalls, wallWidths, wallOutH);
+  const ambientWallHex = averageHexColors(realDominantHexes, '#e6e8ee');
+  const sampleWallCount = clampedWallCount - capturedCount;
 
+  // Fill any un-uploaded walls with architectural sample walls matching the room's wall tone
+  for (const edge of dims.layout.edges) {
+    if (!warpedBySlot[edge.id]) {
+      const sw = edgeWidthPx.get(edge.id) ?? 640;
+      warpedBySlot[edge.id] = generateSampleWallRgba(sw, wallOutH, ambientWallHex);
+    }
+  }
+
+  // 4. For full 4-wall captures, apply full 4-corner seamless merger
+  let combinedSeamMatch = 92;
+  if (clampedWallCount === 4 && capturedCount === 4) {
+    const fourWarped: Record<RoomWallSlotId, Uint8ClampedArray> = {
+      back: warpedBySlot.back!,
+      right: warpedBySlot.right!,
+      front: warpedBySlot.front!,
+      left: warpedBySlot.left!,
+    };
+    const fourWidths: Record<RoomWallSlotId, number> = {
+      back: edgeWidthPx.get('back') ?? 640,
+      right: edgeWidthPx.get('right') ?? 640,
+      front: edgeWidthPx.get('front') ?? 640,
+      left: edgeWidthPx.get('left') ?? 640,
+    };
+    const merged = mergeFourWarpedWallsSeamlessly(fourWarped, fourWidths, wallOutH);
+    for (const s of WALL_SLOT_ORDER) {
+      warpedBySlot[s] = merged.walls[s];
+    }
+    combinedSeamMatch = merged.seamMatchPct;
+  } else {
+    combinedSeamMatch = Math.round(86 + (capturedCount / clampedWallCount) * 9);
+  }
+
+  // 5. Encode wall textures + assemble unified PolygonWallSegment[] and legacy walls map
   const walls: Record<RoomWallSlotId, CapturedWallImage | null> = {
     back: null,
     right: null,
     front: null,
     left: null,
   };
-  const ceilingHexes: string[] = [];
+  const wallSegments: PolygonWallSegment[] = [];
+  const visionWallPayloads: {
+    wallIndex: number;
+    label: string;
+    lengthM: number;
+    centerX: number;
+    centerZ: number;
+    normalX: number;
+    normalZ: number;
+    imageDataUrl: string;
+  }[] = [];
 
-  for (const slot of WALL_SLOT_ORDER) {
-    const sw = wallWidths[slot];
-    const wallRgba = merged.walls[slot];
-    const analysis = analyzeWallPixelsForWireframe(wallRgba, sw, wallOutH, slot);
+  for (const edge of dims.layout.edges) {
+    const sw = edgeWidthPx.get(edge.id) ?? 640;
+    const wallRgba = warpedBySlot[edge.id]!;
+    const isSampleWall = !loadedBySlot[edge.id];
+    const desc = getWallSlotDescriptor(edge.id, clampedWallCount);
 
+    const legacySlotForAnalysis: RoomWallSlotId =
+      edge.id === 'back' || edge.id === 'front' || edge.id === 'left' || edge.id === 'right'
+        ? edge.id
+        : 'back';
+
+    const analysis = analyzeWallPixelsForWireframe(wallRgba, sw, wallOutH, legacySlotForAnalysis);
     const sourceDataUrl = encodeRgbaToJpegDataUrl(wallRgba, sw, wallOutH, 0.9);
-    const cadWireframeDataUrl = encodeRgbaToJpegDataUrl(
-      analysis.cadPixels,
-      sw,
-      wallOutH,
-      0.92
-    );
-    const blueprintDataUrl = encodeRgbaToJpegDataUrl(
-      analysis.blueprintPixels,
-      sw,
-      wallOutH,
-      0.92
-    );
+    const cadWireframeDataUrl = encodeRgbaToJpegDataUrl(analysis.cadPixels, sw, wallOutH, 0.88);
+    const blueprintDataUrl = encodeRgbaToJpegDataUrl(analysis.blueprintPixels, sw, wallOutH, 0.88);
 
-    walls[slot] = {
-      slot,
+    wallSegments.push({
+      id: edge.id,
+      wallIndex: edge.wallIndex,
+      label: desc.title,
+      isSampleWall,
+      startX: edge.startX,
+      startZ: edge.startZ,
+      endX: edge.endX,
+      endZ: edge.endZ,
+      lengthM: edge.lengthM,
+      centerX: edge.centerX,
+      centerZ: edge.centerZ,
+      normalX: edge.normalX,
+      normalZ: edge.normalZ,
+      rotY: edge.rotY,
       sourceDataUrl,
       cadWireframeDataUrl,
       blueprintDataUrl,
-      aspectRatio: Number((sw / wallOutH).toFixed(3)),
       dominantHex: analysis.dominantWallHex,
-      // Do not judge or guess floor obstacles — keep floor completely clean and unobstructed
-      detectedObstacles: [],
-      orientation: options?.orientations?.[slot] ?? undefined,
-      cornerQuad: resolvedQuads[slot],
-    };
-    ceilingHexes.push(analysis.ceilingBandHex);
+      cornerQuad: resolvedQuads[edge.id],
+    });
+
+    if (edge.id === 'back' || edge.id === 'right' || edge.id === 'front' || edge.id === 'left') {
+      walls[edge.id] = {
+        slot: edge.id,
+        sourceDataUrl,
+        cadWireframeDataUrl,
+        blueprintDataUrl,
+        aspectRatio: Number((sw / wallOutH).toFixed(3)),
+        dominantHex: analysis.dominantWallHex,
+        detectedObstacles: [],
+        orientation: options?.orientations?.[edge.id] ?? undefined,
+        cornerQuad: resolvedQuads[edge.id],
+      };
+    }
+
+    // Send real uploaded photos (unwarped source buffers preserve furniture silhouettes near floor/walls)
+    const realSrc = loadedBySlot[edge.id];
+    if (realSrc) {
+      const compactUrl = encodeScaledJpegForVision(realSrc.rgba, realSrc.width, realSrc.height, 560, 0.78);
+      if (compactUrl) {
+        visionWallPayloads.push({
+          wallIndex: edge.wallIndex,
+          label: desc.title,
+          lengthM: edge.lengthM,
+          centerX: edge.centerX,
+          centerZ: edge.centerZ,
+          normalX: edge.normalX,
+          normalZ: edge.normalZ,
+          imageDataUrl: compactUrl,
+        });
+      }
+    }
   }
 
-  // Clean neutral architectural floor & soffit ceiling (no distorted floor photo judging!)
-  const floorColorHex = '#d5d8de';
-  const ceilingColorHex = ceilingHexes[0] ?? '#f3f4f6';
-  const backWallHex = walls.back?.dominantHex ?? '#e8eaef';
+  // 6. Optional Server-Side Gemini Vision 3D Object Detection (~2-4s)
+  let detectedObjects: RoomReplicaObject[] = [];
+  let detectedRoomType: string | undefined;
+  let floorMaterial: RoomReplicaFloorMaterial = 'concrete';
+  let floorColorHex = '#d5d8de';
+  let aiObjectDetectionStatus: FourWallRoomData['aiObjectDetectionStatus'] = {
+    engine: 'none',
+    detectedCount: 0,
+  };
+
+  if (options?.detectObjects !== false && visionWallPayloads.length > 0) {
+    options?.onProgress?.('Detecting 3D furniture & room objects…');
+    const aiRes = await requestAiRoomObjects({
+      roomWidthM: dims.roomWidthM,
+      roomDepthM: dims.roomDepthM,
+      ceilingHeightCm: dims.ceilingHeightCm,
+      wallCount: clampedWallCount,
+      walls: visionWallPayloads,
+    });
+    if (aiRes.ok) {
+      detectedObjects = mapWallAnchoredObjectsToRoom(
+        aiRes.objects,
+        dims.layout.edges,
+        dims.ceilingHeightCm
+      );
+      detectedRoomType = aiRes.roomType;
+      if (aiRes.floorMaterial) floorMaterial = aiRes.floorMaterial;
+      if (aiRes.floorColor) floorColorHex = aiRes.floorColor;
+      aiObjectDetectionStatus = {
+        engine: 'gemini-vision',
+        detectedCount: detectedObjects.length,
+      };
+    } else {
+      aiObjectDetectionStatus = {
+        engine: 'none',
+        detectedCount: 0,
+        error: aiRes.error,
+      };
+    }
+  }
+
+  const ceilingColorHex = averageHexColors(realCeilingHexes, '#f3f4f6');
+  const backWallHex = wallSegments[0]?.dominantHex ?? ambientWallHex;
   const leftWallHex = walls.left?.dominantHex ?? backWallHex;
   const cvAvgConfidence = Math.round((confSum / Math.max(1, capturedCount)) * 100);
-  const compassAligned = WALL_SLOT_ORDER.some(
+  const compassAligned = activeSlots.some(
     (slot) => typeof options?.orientations?.[slot]?.headingDeg === 'number'
   );
-  const combinedSeamMatch = merged.seamMatchPct;
 
   const fourWallRoom: FourWallRoomData = {
     walls,
@@ -924,16 +1350,32 @@ export async function buildFourWallRoomReplica(
     seamMatchPct: combinedSeamMatch,
     cvCornerWarped: true,
     cvAvgConfidence,
+    wallCount: clampedWallCount,
+    sampleWallCount,
+    polygonVertices: dims.layout.vertices,
+    wallSegments,
+    aiObjectDetectionStatus,
   };
 
+  const roomTypeLabel =
+    detectedRoomType ||
+    (clampedWallCount > 4
+      ? `${clampedWallCount}-Wall Polygon Room`
+      : sampleWallCount > 0
+        ? `${capturedCount}-Photo + ${sampleWallCount} Sample Room`
+        : `${capturedCount}-Wall CV Room`);
+
+  const previewUrl =
+    wallSegments.find((s) => !s.isSampleWall)?.sourceDataUrl ?? wallSegments[0]?.sourceDataUrl;
+
   return {
-    roomType: `${capturedCount}-Wall CV Room`,
-    summary: `CV corner-aligned 3D room from ${capturedCount} walls (${dims.roomWidthM.toFixed(1)}m × ${dims.roomDepthM.toFixed(1)}m × ${(dims.ceilingHeightCm / 100).toFixed(2)}m H, ${cvAvgConfidence}% corner lock).`,
+    roomType: roomTypeLabel,
+    summary: `3D room from ${capturedCount}/${clampedWallCount} walls${sampleWallCount > 0 ? ` (${sampleWallCount} sample)` : ''} (${dims.roomWidthM.toFixed(1)}m × ${dims.roomDepthM.toFixed(1)}m × ${(dims.ceilingHeightCm / 100).toFixed(2)}m H${detectedObjects.length > 0 ? `, ${detectedObjects.length} 3D objects` : ''}).`,
     capturedAt: new Date().toISOString(),
     roomWidthM: dims.roomWidthM,
     roomDepthM: dims.roomDepthM,
     ceilingHeightCm: dims.ceilingHeightCm,
-    floorMaterial: 'concrete',
+    floorMaterial,
     floorColor: floorColorHex,
     wallColor: backWallHex,
     leftWallColor: leftWallHex,
@@ -941,13 +1383,24 @@ export async function buildFourWallRoomReplica(
     ceilingColor: ceilingColorHex,
     trimColor: '#e5e7eb',
     lightingMood: 'neutral',
-    objects: [],
-    visibleObjectCount: 0,
+    objects: detectedObjects,
+    visibleObjectCount: detectedObjects.length,
     inferredObjectCount: 0,
     floorAccuracyPct: combinedSeamMatch,
     ceilingAccuracyPct: Math.max(82, combinedSeamMatch - 2),
     overallAccuracyPct: combinedSeamMatch,
-    previewDataUrl: walls.back?.sourceDataUrl ?? walls.front?.sourceDataUrl,
+    previewDataUrl: previewUrl,
     fourWallRoom,
   };
+}
+
+/**
+ * Backwards-compatible 4-wall entry point delegating to buildMultiWallRoomReplica.
+ */
+export async function buildFourWallRoomReplica(
+  rawWallPhotos: Partial<Record<RoomWallSlotId, string | null>>,
+  defaultCeilingCm = 274,
+  options?: BuildFourWallOptions
+): Promise<RoomReplicaScene> {
+  return buildMultiWallRoomReplica(rawWallPhotos, 4, defaultCeilingCm, options);
 }

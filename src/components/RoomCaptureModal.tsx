@@ -17,9 +17,12 @@ import {
   Compass,
   ImagePlus,
   Loader2,
+  Minus,
+  Plus,
   RotateCw,
   Ruler,
   Scan,
+  Sparkles,
   Trash2,
   Upload,
   Video,
@@ -27,6 +30,7 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  AnyWallSlotId,
   LightingPreset,
   RoomReplicaScene,
   RoomWallSlotId,
@@ -35,14 +39,18 @@ import type {
 } from '../types/pole';
 import { isDarkLighting } from '../utils/poleConfig';
 import {
-  buildFourWallRoomReplica,
+  buildMultiWallRoomReplica,
   detectCornerQuadAndAspectFromDataUrl,
-  estimateFourWallDimensions,
-  rotateWallSlotsClockwise,
-  swapWallSlots,
-  WALL_SLOT_META,
-  WALL_SLOT_ORDER,
+  estimateMultiWallDimensions,
 } from '../utils/fourWallReconstructor';
+import { prewarmRoomWallImageCache } from '../three/roomReplicaBuilder';
+import {
+  getActiveCaptureSlots,
+  getClockwisePerimeterSlots,
+  getWallSlotDescriptor,
+  MAX_ROOM_WALLS,
+  MIN_ROOM_WALLS,
+} from '../utils/multiWallGeometry';
 import {
   computeDefaultDepthQuad,
   evaluateRoomAlignmentSummary,
@@ -61,6 +69,37 @@ import {
   type CompassReading,
   type DeviceOrientationEventLike,
 } from '../utils/compassSensor';
+
+function isCardinalSlot(slot: AnyWallSlotId): slot is RoomWallSlotId {
+  return slot === 'back' || slot === 'front' || slot === 'left' || slot === 'right';
+}
+
+function swapAnyWallSlots<T>(
+  record: Partial<Record<AnyWallSlotId, T>>,
+  slotA: AnyWallSlotId,
+  slotB: AnyWallSlotId
+): Partial<Record<AnyWallSlotId, T>> {
+  if (slotA === slotB) return { ...record };
+  return {
+    ...record,
+    [slotA]: record[slotB],
+    [slotB]: record[slotA],
+  };
+}
+
+function rotatePerimeterSlotsClockwise<T>(
+  record: Partial<Record<AnyWallSlotId, T>>,
+  perimeterSlots: AnyWallSlotId[]
+): Partial<Record<AnyWallSlotId, T>> {
+  const next = { ...record };
+  const n = perimeterSlots.length;
+  for (let i = 0; i < n; i++) {
+    const target = perimeterSlots[i];
+    const source = perimeterSlots[(i - 1 + n) % n];
+    next[target] = record[source];
+  }
+  return next;
+}
 
 type CornerKey = 'tl' | 'tr' | 'br' | 'bl';
 type DragHandleTarget = { kind: 'wall' | 'depth'; key: CornerKey };
@@ -127,22 +166,29 @@ interface RoomCaptureModalProps {
   open: boolean;
   lighting: LightingPreset;
   ceilingHeightCm: number;
-  photos: Record<RoomWallSlotId, string | null>;
-  onChangePhotos: Dispatch<SetStateAction<Record<RoomWallSlotId, string | null>>>;
-  orientations: Record<RoomWallSlotId, WallCaptureOrientation | null>;
+  wallCount: number;
+  onChangeWallCount: Dispatch<SetStateAction<number>>;
+  photos: Partial<Record<AnyWallSlotId, string | null>>;
+  onChangePhotos: Dispatch<SetStateAction<Partial<Record<AnyWallSlotId, string | null>>>>;
+  orientations: Partial<Record<AnyWallSlotId, WallCaptureOrientation | null>>;
   onChangeOrientations: Dispatch<
-    SetStateAction<Record<RoomWallSlotId, WallCaptureOrientation | null>>
+    SetStateAction<Partial<Record<AnyWallSlotId, WallCaptureOrientation | null>>>
   >;
-  cornerQuads: Record<RoomWallSlotId, WallCornerQuad | null>;
-  onChangeCornerQuads: Dispatch<SetStateAction<Record<RoomWallSlotId, WallCornerQuad | null>>>;
+  cornerQuads: Partial<Record<AnyWallSlotId, WallCornerQuad | null>>;
+  onChangeCornerQuads: Dispatch<
+    SetStateAction<Partial<Record<AnyWallSlotId, WallCornerQuad | null>>>
+  >;
   onClose: () => void;
   onGenerateRoom: (scene: RoomReplicaScene) => void;
+  onTriggerImportGlb?: () => void;
 }
 
 export function RoomCaptureModal({
   open,
   lighting,
   ceilingHeightCm,
+  wallCount,
+  onChangeWallCount,
   photos,
   onChangePhotos,
   orientations,
@@ -151,18 +197,21 @@ export function RoomCaptureModal({
   onChangeCornerQuads,
   onClose,
   onGenerateRoom,
+  onTriggerImportGlb,
 }: RoomCaptureModalProps) {
   // 1st slot is 'back' internally (rendered straight ahead in 3D as "Front Facing")
-  const [activeSlot, setActiveSlot] = useState<RoomWallSlotId>('back');
+  const [activeSlot, setActiveSlot] = useState<AnyWallSlotId>('back');
   const [inputMode, setInputMode] = useState<'camera' | 'preview'>('camera');
   const [cameraReady, setCameraReady] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
-  const [swapSource, setSwapSource] = useState<RoomWallSlotId | null>(null);
+  const [swapSource, setSwapSource] = useState<AnyWallSlotId | null>(null);
   const [isGenerating, setIsGenerating] = useState(false);
+  const [genProgress, setGenProgress] = useState<string>('Building 3D Room…');
+  const [detectObjectsAi, setDetectObjectsAi] = useState(true);
   const [genError, setGenError] = useState<string | null>(null);
   const [draggingHandle, setDraggingHandle] = useState<DragHandleTarget | null>(null);
   const [isDetectingCorners, setIsDetectingCorners] = useState(false);
-  const [wallAspects, setWallAspects] = useState<Partial<Record<RoomWallSlotId, number>>>({});
+  const [wallAspects, setWallAspects] = useState<Partial<Record<AnyWallSlotId, number>>>({});
 
   // Phone Compass & Tilt Sensor State
   const [compassReading, setCompassReading] = useState<CompassReading | null>(null);
@@ -181,53 +230,80 @@ export function RoomCaptureModal({
   const manualSlotSelectUntilRef = useRef<number>(0);
 
   // Refs for smooth, zero-stale-closure window-level corner pin dragging
-  const activeSlotRef = useRef<RoomWallSlotId>(activeSlot);
+  const activeSlotRef = useRef<AnyWallSlotId>(activeSlot);
   const cornerQuadsRef = useRef(cornerQuads);
   activeSlotRef.current = activeSlot;
   cornerQuadsRef.current = cornerQuads;
 
   const isDark = isDarkLighting(lighting);
 
-  const capturedCount = WALL_SLOT_ORDER.filter((slot) => Boolean(photos[slot])).length;
-  const allCaptured = capturedCount === 4;
-  const activePhoto = photos[activeSlot];
-  const activeQuad = cornerQuads[activeSlot];
-  const activeMeta = WALL_SLOT_META[activeSlot];
+  const activeSlots = useMemo(() => getActiveCaptureSlots(wallCount), [wallCount]);
+  const perimeterSlots = useMemo(() => getClockwisePerimeterSlots(wallCount), [wallCount]);
+
+  // Keep activeSlot valid if wallCount decreases
+  useEffect(() => {
+    if (!activeSlots.includes(activeSlot)) {
+      setActiveSlot('back');
+    }
+  }, [activeSlots, activeSlot]);
+
+  const capturedCount = activeSlots.filter((slot) => Boolean(photos[slot])).length;
+  const sampleWallCount = Math.max(0, wallCount - capturedCount);
+  const canGenerate = capturedCount >= 1;
+  const allCaptured = capturedCount === wallCount;
+  const activePhoto = photos[activeSlot] ?? null;
+  const activeQuad = cornerQuads[activeSlot] ?? null;
+  const activeMeta = getWallSlotDescriptor(activeSlot, wallCount);
 
   const activeQuality = useMemo(
     () => (activeQuad ? evaluateWallAlignmentQuality(activeQuad) : null),
     [activeQuad]
   );
 
+  const activeSlotQuads = useMemo(() => {
+    const out: Partial<Record<AnyWallSlotId, WallCornerQuad | null>> = {};
+    for (const s of activeSlots) {
+      if (cornerQuads[s]) out[s] = cornerQuads[s];
+    }
+    return out;
+  }, [activeSlots, cornerQuads]);
+
   const roomAlignment = useMemo(
-    () => evaluateRoomAlignmentSummary(cornerQuads),
-    [cornerQuads]
+    () => evaluateRoomAlignmentSummary(activeSlotQuads),
+    [activeSlotQuads]
   );
 
   const liveEstimatedDims = useMemo(() => {
-    if (capturedCount === 0) return null;
-    return estimateFourWallDimensions(wallAspects, ceilingHeightCm, cornerQuads);
-  }, [capturedCount, wallAspects, ceilingHeightCm, cornerQuads]);
+    if (capturedCount === 0) {
+      return wallCount > 4
+        ? estimateMultiWallDimensions({}, wallCount, ceilingHeightCm, {})
+        : null;
+    }
+    return estimateMultiWallDimensions(wallAspects, wallCount, ceilingHeightCm, activeSlotQuads);
+  }, [capturedCount, wallCount, wallAspects, ceilingHeightCm, activeSlotQuads]);
 
   const compassMatch =
-    compassReading && referenceHeadingDeg !== null
+    wallCount === 4 && compassReading && referenceHeadingDeg !== null
       ? headingToWallSlot(compassReading.headingDeg, referenceHeadingDeg)
       : null;
 
   const targetTurnGuidance =
-    compassReading && referenceHeadingDeg !== null
+    wallCount === 4 &&
+    isCardinalSlot(activeSlot) &&
+    compassReading &&
+    referenceHeadingDeg !== null
       ? getTurnGuidanceForTargetSlot(compassReading.headingDeg, referenceHeadingDeg, activeSlot)
       : null;
 
   const runCvCornerDetection = useCallback(
-    async (slot: RoomWallSlotId, dataUrl: string) => {
+    async (slot: AnyWallSlotId, dataUrl: string) => {
       try {
         setIsDetectingCorners(true);
         const { quad, aspectRatio } = await detectCornerQuadAndAspectFromDataUrl(dataUrl);
         onChangeCornerQuads((prev) => ({ ...prev, [slot]: quad }));
         setWallAspects((prev) => ({ ...prev, [slot]: aspectRatio }));
       } catch {
-        // Fallback handled inside buildFourWallRoomReplica
+        // Fallback handled inside buildMultiWallRoomReplica
       } finally {
         setIsDetectingCorners(false);
       }
@@ -238,13 +314,13 @@ export function RoomCaptureModal({
   // Automatically detect corners & image aspects for any loaded wall photo
   useEffect(() => {
     if (!open) return;
-    for (const slot of WALL_SLOT_ORDER) {
+    for (const slot of activeSlots) {
       const url = photos[slot];
       if (url && (!cornerQuads[slot] || wallAspects[slot] === undefined)) {
         void runCvCornerDetection(slot, url);
       }
     }
-  }, [open, photos, cornerQuads, wallAspects, runCvCornerDetection]);
+  }, [open, activeSlots, photos, cornerQuads, wallAspects, runCvCornerDetection]);
 
   // Smooth window-level pointer tracking so ALL 4 green wall dots AND ALL 4 cyan depth dots move freely
   useEffect(() => {
@@ -438,7 +514,7 @@ export function RoomCaptureModal({
   };
 
   const handleLockReferenceHeading = () => {
-    if (!compassReading) return;
+    if (!compassReading || !isCardinalSlot(activeSlot)) return;
     const refDeg = normalizeHeadingDeg(
       compassReading.headingDeg - getIdealSlotHeadingDeg(activeSlot)
     );
@@ -477,17 +553,17 @@ export function RoomCaptureModal({
   }, [open, isGenerating, onClose]);
 
   const advanceToNextEmptySlot = useCallback(
-    (nextPhotos: Record<RoomWallSlotId, string | null>, fromSlot: RoomWallSlotId) => {
-      const startIdx = WALL_SLOT_ORDER.indexOf(fromSlot);
-      for (let step = 1; step <= WALL_SLOT_ORDER.length; step++) {
-        const candidate = WALL_SLOT_ORDER[(startIdx + step) % WALL_SLOT_ORDER.length];
+    (nextPhotos: Partial<Record<AnyWallSlotId, string | null>>, fromSlot: AnyWallSlotId) => {
+      const startIdx = activeSlots.indexOf(fromSlot);
+      for (let step = 1; step <= activeSlots.length; step++) {
+        const candidate = activeSlots[(startIdx + step) % activeSlots.length];
         if (!nextPhotos[candidate]) {
           setActiveSlot(candidate);
           return;
         }
       }
     },
-    []
+    [activeSlots]
   );
 
   const handleCaptureFromCamera = () => {
@@ -509,7 +585,7 @@ export function RoomCaptureModal({
     const liveHeading = liveCompassRef.current;
     const capturedOrientation = toWallCaptureOrientation(liveHeading);
 
-    if (liveHeading && referenceHeadingDeg === null) {
+    if (liveHeading && referenceHeadingDeg === null && isCardinalSlot(activeSlot)) {
       setReferenceHeadingDeg(
         normalizeHeadingDeg(liveHeading.headingDeg - getIdealSlotHeadingDeg(activeSlot))
       );
@@ -557,28 +633,33 @@ export function RoomCaptureModal({
   };
 
   const handleBatchUploadChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = Array.from(e.target.files ?? []).slice(0, 4);
+    const files = Array.from(e.target.files ?? []).slice(0, MAX_ROOM_WALLS);
     if (files.length === 0) return;
     try {
       const urls = await Promise.all(files.map(readFileAsDataUrl));
-      const next: Record<RoomWallSlotId, string | null> = { ...photos };
-      const nextOrient: Record<RoomWallSlotId, WallCaptureOrientation | null> = { ...orientations };
-      const nextQuads: Record<RoomWallSlotId, WallCornerQuad | null> = { ...cornerQuads };
-      const updatedSlots: { slot: RoomWallSlotId; url: string }[] = [];
+      const targetWallCount = Math.max(wallCount, Math.min(MAX_ROOM_WALLS, Math.max(MIN_ROOM_WALLS, urls.length)));
+      if (targetWallCount !== wallCount) {
+        onChangeWallCount(targetWallCount);
+      }
+      const targetSlots = getActiveCaptureSlots(targetWallCount);
 
-      if (urls.length === 4) {
-        // Exact requested order: 1. Front Facing -> 2. Back Wall -> 3. Left Side -> 4. Right Side
-        WALL_SLOT_ORDER.forEach((slot, idx) => {
+      const next: Partial<Record<AnyWallSlotId, string | null>> = { ...photos };
+      const nextOrient: Partial<Record<AnyWallSlotId, WallCaptureOrientation | null>> = { ...orientations };
+      const nextQuads: Partial<Record<AnyWallSlotId, WallCornerQuad | null>> = { ...cornerQuads };
+      const updatedSlots: { slot: AnyWallSlotId; url: string }[] = [];
+
+      if (urls.length >= targetWallCount) {
+        targetSlots.forEach((slot, idx) => {
           next[slot] = urls[idx];
           nextOrient[slot] = null;
           nextQuads[slot] = null;
           updatedSlots.push({ slot, url: urls[idx] });
         });
       } else {
-        const startIdx = WALL_SLOT_ORDER.indexOf(activeSlot);
+        const startIdx = Math.max(0, targetSlots.indexOf(activeSlot));
         const orderedSlots = [
-          ...WALL_SLOT_ORDER.slice(startIdx),
-          ...WALL_SLOT_ORDER.slice(0, startIdx),
+          ...targetSlots.slice(startIdx),
+          ...targetSlots.slice(0, startIdx),
         ];
         const emptyFirst = [
           ...orderedSlots.filter((s) => !next[s]),
@@ -658,7 +739,7 @@ export function RoomCaptureModal({
     }));
   };
 
-  const handleSlotClick = (slot: RoomWallSlotId) => {
+  const handleSlotClick = (slot: AnyWallSlotId) => {
     manualSlotSelectUntilRef.current = Date.now() + 2500;
     if (swapSource) {
       if (swapSource === slot) {
@@ -666,9 +747,9 @@ export function RoomCaptureModal({
         return;
       }
       const fromSlot = swapSource;
-      onChangePhotos((prev) => swapWallSlots(prev, fromSlot, slot));
-      onChangeOrientations((prev) => swapWallSlots(prev, fromSlot, slot));
-      onChangeCornerQuads((prev) => swapWallSlots(prev, fromSlot, slot));
+      onChangePhotos((prev) => swapAnyWallSlots(prev, fromSlot, slot));
+      onChangeOrientations((prev) => swapAnyWallSlots(prev, fromSlot, slot));
+      onChangeCornerQuads((prev) => swapAnyWallSlots(prev, fromSlot, slot));
       setWallAspects((prev) => {
         const next = { ...prev };
         const tmp = next[fromSlot];
@@ -690,12 +771,38 @@ export function RoomCaptureModal({
 
   const handleRotateAll = () => {
     setSwapSource(null);
-    onChangePhotos((prev) => rotateWallSlotsClockwise(prev));
-    onChangeOrientations((prev) => rotateWallSlotsClockwise(prev));
-    onChangeCornerQuads((prev) => rotateWallSlotsClockwise(prev));
+    onChangePhotos((prev) => rotatePerimeterSlotsClockwise(prev, perimeterSlots));
+    onChangeOrientations((prev) => rotatePerimeterSlotsClockwise(prev, perimeterSlots));
+    onChangeCornerQuads((prev) => rotatePerimeterSlotsClockwise(prev, perimeterSlots));
   };
 
-  const handleClearWall = (slot: RoomWallSlotId) => {
+  const handleAddWallSlot = () => {
+    if (wallCount >= MAX_ROOM_WALLS) return;
+    const nextCount = wallCount + 1;
+    onChangeWallCount(nextCount);
+    const nextSlots = getActiveCaptureSlots(nextCount);
+    const newest = nextSlots[nextSlots.length - 1];
+    if (newest) {
+      setActiveSlot(newest);
+      setInputMode(photos[newest] ? 'preview' : 'camera');
+    }
+  };
+
+  const handleRemoveLastWallSlot = () => {
+    if (wallCount <= MIN_ROOM_WALLS) return;
+    const removedSlot = activeSlots[activeSlots.length - 1];
+    const nextCount = wallCount - 1;
+    onChangeWallCount(nextCount);
+    if (removedSlot) {
+      onChangePhotos((prev) => ({ ...prev, [removedSlot]: null }));
+      onChangeOrientations((prev) => ({ ...prev, [removedSlot]: null }));
+      onChangeCornerQuads((prev) => ({ ...prev, [removedSlot]: null }));
+      if (swapSource === removedSlot) setSwapSource(null);
+      if (activeSlot === removedSlot) setActiveSlot('back');
+    }
+  };
+
+  const handleClearWall = (slot: AnyWallSlotId) => {
     onChangePhotos((prev) => ({ ...prev, [slot]: null }));
     onChangeOrientations((prev) => ({ ...prev, [slot]: null }));
     onChangeCornerQuads((prev) => ({ ...prev, [slot]: null }));
@@ -709,25 +816,29 @@ export function RoomCaptureModal({
   };
 
   const handleGenerate = async () => {
-    if (!allCaptured || isGenerating) return;
+    if (!canGenerate || isGenerating) return;
     setIsGenerating(true);
+    setGenProgress('Warping wall photos…');
     setGenError(null);
     try {
-      const completePhotos: Record<RoomWallSlotId, string> = {
-        back: photos.back!,
-        right: photos.right!,
-        front: photos.front!,
-        left: photos.left!,
-      };
-      const replica = await buildFourWallRoomReplica(completePhotos, ceilingHeightCm, {
+      const replica = await buildMultiWallRoomReplica(photos, wallCount, ceilingHeightCm, {
         orientations,
         cornerQuads,
+        detectObjects: detectObjectsAi,
+        onProgress: setGenProgress,
       });
+      const wallUrls =
+        replica.fourWallRoom?.wallSegments?.map((s) => s.sourceDataUrl).filter(Boolean) ?? [];
+      if (wallUrls.length > 0) {
+        await prewarmRoomWallImageCache(wallUrls);
+      }
       stopCamera();
       onGenerateRoom(replica);
-    } catch {
+    } catch (err) {
       setGenError(
-        'Failed to generate 3D seamless room. Please check your 4 wall photos and try again.'
+        err instanceof Error
+          ? err.message
+          : 'Failed to generate 3D room. Please check your wall photos and try again.'
       );
     } finally {
       setIsGenerating(false);
@@ -794,13 +905,15 @@ export function RoomCaptureModal({
                 className={`px-2 py-0.5 rounded-full font-mono text-[10.5px] font-bold tabular-nums border ${
                   allCaptured
                     ? 'bg-emerald-500/20 border-emerald-400/45 text-emerald-400'
-                    : isDark
-                      ? 'bg-white/8 border-white/12 text-zinc-300'
-                      : 'bg-stone-100 border-stone-300 text-stone-700'
+                    : canGenerate
+                      ? 'bg-violet-500/20 border-violet-400/45 text-violet-400'
+                      : isDark
+                        ? 'bg-white/8 border-white/12 text-zinc-300'
+                        : 'bg-stone-100 border-stone-300 text-stone-700'
                 }`}
                 data-testid="capture-wall-counter"
               >
-                {capturedCount}/4 Walls
+                {capturedCount}/{wallCount} Walls{sampleWallCount > 0 && canGenerate ? ` (+${sampleWallCount} Sample)` : ''}
               </span>
               {roomAlignment.evaluatedCount > 0 && (
                 <span
@@ -831,7 +944,7 @@ export function RoomCaptureModal({
               )}
             </div>
             <p className={`text-[11px] truncate ${mutedText}`}>
-              Order: 1 Front Facing → 2 Back Wall → 3 Left Side → 4 Right Side. Drag green dots for wall corners &amp; cyan dots for room depth.
+              Upload 1 to {wallCount} wall photos (unfilled walls become sample walls). Add extra walls for 5–8 sided rooms.
             </p>
           </div>
           <button
@@ -1266,7 +1379,7 @@ export function RoomCaptureModal({
                   className="px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 border border-white/18 text-white text-[11px] font-semibold inline-flex items-center gap-1.5 transition-colors"
                 >
                   <ImagePlus className="w-3.5 h-3.5" aria-hidden="true" />
-                  <span>Upload 4</span>
+                  <span>Batch Upload</span>
                 </button>
               </div>
             </div>
@@ -1277,103 +1390,213 @@ export function RoomCaptureModal({
                 isDark ? 'bg-white/[0.04] border-white/10' : 'bg-stone-50/90 border-stone-900/10'
               }`}
             >
-              {/* Top-Down Proportional 4-Wall Room Diagram (reflects exact calculated non-square W x D) */}
+              {/* Top-Down Proportional Room Diagram (4-wall rect or 5..8 wall interactive SVG polygon) */}
               <div className="flex flex-col items-center gap-1.5">
                 <span className={`text-[10px] font-semibold uppercase tracking-wider ${mutedText}`}>
-                  Room Plan
+                  Room Plan ({wallCount} Walls)
                 </span>
                 <div className="w-[116px] h-[112px] flex items-center justify-center">
-                  <div
-                    className="relative flex items-center justify-center transition-all duration-200"
-                    style={{ width: `${planDims.boxW}px`, height: `${planDims.boxH}px` }}
-                    data-testid="room-plan-footprint"
-                  >
+                  {wallCount > 4 && liveEstimatedDims ? (
+                    <svg
+                      viewBox="-62 -62 124 124"
+                      className="w-[112px] h-[112px] overflow-visible"
+                      data-testid="room-plan-polygon-preview"
+                    >
+                      {(() => {
+                        const edges = liveEstimatedDims.layout.edges;
+                        const maxHalf = Math.max(
+                          liveEstimatedDims.roomWidthM / 2,
+                          liveEstimatedDims.roomDepthM / 2,
+                          0.8
+                        );
+                        const scale = 44 / maxHalf;
+                        const polyPts = liveEstimatedDims.layout.vertices
+                          .map((v) => `${(v.x * scale).toFixed(1)},${(v.z * scale).toFixed(1)}`)
+                          .join(' ');
+                        return (
+                          <>
+                            <polygon
+                              points={polyPts}
+                              fill={isDark ? 'rgba(255,255,255,0.04)' : 'rgba(124,58,237,0.06)'}
+                              stroke="none"
+                            />
+                            <circle
+                              cx={0}
+                              cy={0}
+                              r={10}
+                              fill="none"
+                              stroke={isDark ? 'rgba(255,255,255,0.25)' : 'rgba(120,113,108,0.45)'}
+                              strokeDasharray="2 2"
+                            />
+                            <text
+                              x={0}
+                              y={2.5}
+                              textAnchor="middle"
+                              fontSize={6.5}
+                              fill={isDark ? '#a1a1aa' : '#57534e'}
+                            >
+                              Pole
+                            </text>
+                            {edges.map((edge) => {
+                              const desc = getWallSlotDescriptor(edge.id, wallCount);
+                              const isAct = activeSlot === edge.id;
+                              const isFilled = Boolean(photos[edge.id]);
+                              const x1 = edge.startX * scale;
+                              const y1 = edge.startZ * scale;
+                              const x2 = edge.endX * scale;
+                              const y2 = edge.endZ * scale;
+                              const lx = edge.centerX * scale - edge.normalX * 11;
+                              const ly = edge.centerZ * scale - edge.normalZ * 11;
+                              return (
+                                <g
+                                  key={edge.id}
+                                  onClick={() => handleSlotClick(edge.id)}
+                                  className="cursor-pointer"
+                                >
+                                  <line
+                                    x1={x1}
+                                    y1={y1}
+                                    x2={x2}
+                                    y2={y2}
+                                    stroke="transparent"
+                                    strokeWidth={12}
+                                  />
+                                  <line
+                                    x1={x1}
+                                    y1={y1}
+                                    x2={x2}
+                                    y2={y2}
+                                    stroke={
+                                      isAct
+                                        ? '#8b5cf6'
+                                        : isFilled
+                                          ? '#10b981'
+                                          : isDark
+                                            ? '#52525b'
+                                            : '#a8a29e'
+                                    }
+                                    strokeWidth={isAct ? 4.5 : 3.2}
+                                    strokeLinecap="round"
+                                    strokeDasharray={isFilled || isAct ? undefined : '3 2.5'}
+                                  />
+                                  <text
+                                    x={lx}
+                                    y={ly + 2.5}
+                                    textAnchor="middle"
+                                    fontSize={7.5}
+                                    fontWeight={700}
+                                    fill={
+                                      isAct
+                                        ? '#a78bfa'
+                                        : isFilled
+                                          ? '#10b981'
+                                          : isDark
+                                            ? '#a1a1aa'
+                                            : '#57534e'
+                                    }
+                                  >
+                                    {desc.stepNumber}
+                                  </text>
+                                </g>
+                              );
+                            })}
+                          </>
+                        );
+                      })()}
+                    </svg>
+                  ) : (
                     <div
-                      className={`relative w-7 h-7 rounded-full border border-dashed flex items-center justify-center text-[8px] font-mono ${
-                        isDark ? 'border-white/25 text-zinc-400' : 'border-stone-400 text-stone-500'
-                      }`}
+                      className="relative flex items-center justify-center transition-all duration-200"
+                      style={{ width: `${planDims.boxW}px`, height: `${planDims.boxH}px` }}
+                      data-testid="room-plan-footprint"
                     >
-                      {liveCompassArrowDeg !== null ? (
-                        <div
-                          className="w-full h-full flex items-start justify-center transition-transform duration-100"
-                          style={{ transform: `rotate(${liveCompassArrowDeg}deg)` }}
-                          aria-hidden="true"
-                        >
-                          <span className="w-1.5 h-1.5 rounded-full bg-violet-500 -mt-0.5 shadow-[0_0_6px_rgba(139,92,246,0.9)]" />
-                        </div>
-                      ) : (
-                        <span>Pole</span>
-                      )}
+                      <div
+                        className={`relative w-7 h-7 rounded-full border border-dashed flex items-center justify-center text-[8px] font-mono ${
+                          isDark ? 'border-white/25 text-zinc-400' : 'border-stone-400 text-stone-500'
+                        }`}
+                      >
+                        {liveCompassArrowDeg !== null ? (
+                          <div
+                            className="w-full h-full flex items-start justify-center transition-transform duration-100"
+                            style={{ transform: `rotate(${liveCompassArrowDeg}deg)` }}
+                            aria-hidden="true"
+                          >
+                            <span className="w-1.5 h-1.5 rounded-full bg-violet-500 -mt-0.5 shadow-[0_0_6px_rgba(139,92,246,0.9)]" />
+                          </div>
+                        ) : (
+                          <span>Pole</span>
+                        )}
+                      </div>
+
+                      {/* 1. Front Facing Wall (Top / Ahead of camera) */}
+                      <button
+                        type="button"
+                        onClick={() => handleSlotClick('back')}
+                        className={`absolute top-0 left-3.5 right-3.5 h-4 rounded text-[8.5px] font-bold truncate transition-all ${
+                          activeSlot === 'back'
+                            ? 'bg-violet-600 text-white ring-2 ring-violet-400/50'
+                            : photos.back
+                              ? 'bg-emerald-500/85 text-white'
+                              : isDark
+                                ? 'bg-white/10 border border-dashed border-white/25 text-zinc-300'
+                                : 'bg-stone-200/80 border border-dashed border-stone-400 text-stone-700'
+                        }`}
+                      >
+                        1 F
+                      </button>
+
+                      {/* 2. Back Wall (Bottom / Behind camera) */}
+                      <button
+                        type="button"
+                        onClick={() => handleSlotClick('front')}
+                        className={`absolute bottom-0 left-3.5 right-3.5 h-4 rounded text-[8.5px] font-bold truncate transition-all ${
+                          activeSlot === 'front'
+                            ? 'bg-violet-600 text-white ring-2 ring-violet-400/50'
+                            : photos.front
+                              ? 'bg-emerald-500/85 text-white'
+                              : isDark
+                                ? 'bg-white/10 border border-dashed border-white/25 text-zinc-300'
+                                : 'bg-stone-200/80 border border-dashed border-stone-400 text-stone-700'
+                        }`}
+                      >
+                        2 B
+                      </button>
+
+                      {/* 3. Left Side Wall */}
+                      <button
+                        type="button"
+                        onClick={() => handleSlotClick('left')}
+                        className={`absolute left-0 top-4.5 bottom-4.5 w-4 rounded text-[8px] font-bold flex items-center justify-center transition-all ${
+                          activeSlot === 'left'
+                            ? 'bg-violet-600 text-white ring-2 ring-violet-400/50'
+                            : photos.left
+                              ? 'bg-emerald-500/85 text-white'
+                              : isDark
+                                ? 'bg-white/10 border border-dashed border-white/25 text-zinc-300'
+                                : 'bg-stone-200/80 border border-dashed border-stone-400 text-stone-700'
+                        }`}
+                      >
+                        L
+                      </button>
+
+                      {/* 4. Right Side Wall */}
+                      <button
+                        type="button"
+                        onClick={() => handleSlotClick('right')}
+                        className={`absolute right-0 top-4.5 bottom-4.5 w-4 rounded text-[8px] font-bold flex items-center justify-center transition-all ${
+                          activeSlot === 'right'
+                            ? 'bg-violet-600 text-white ring-2 ring-violet-400/50'
+                            : photos.right
+                              ? 'bg-emerald-500/85 text-white'
+                              : isDark
+                                ? 'bg-white/10 border border-dashed border-white/25 text-zinc-300'
+                                : 'bg-stone-200/80 border border-dashed border-stone-400 text-stone-700'
+                        }`}
+                      >
+                        R
+                      </button>
                     </div>
-
-                    {/* 1. Front Facing Wall (Top / Ahead of camera) */}
-                    <button
-                      type="button"
-                      onClick={() => handleSlotClick('back')}
-                      className={`absolute top-0 left-3.5 right-3.5 h-4 rounded text-[8.5px] font-bold truncate transition-all ${
-                        activeSlot === 'back'
-                          ? 'bg-violet-600 text-white ring-2 ring-violet-400/50'
-                          : photos.back
-                            ? 'bg-emerald-500/85 text-white'
-                            : isDark
-                              ? 'bg-white/12 text-zinc-300'
-                              : 'bg-stone-200 text-stone-700'
-                      }`}
-                    >
-                      1 F
-                    </button>
-
-                    {/* 2. Back Wall (Bottom / Behind camera) */}
-                    <button
-                      type="button"
-                      onClick={() => handleSlotClick('front')}
-                      className={`absolute bottom-0 left-3.5 right-3.5 h-4 rounded text-[8.5px] font-bold truncate transition-all ${
-                        activeSlot === 'front'
-                          ? 'bg-violet-600 text-white ring-2 ring-violet-400/50'
-                          : photos.front
-                            ? 'bg-emerald-500/85 text-white'
-                            : isDark
-                              ? 'bg-white/12 text-zinc-300'
-                              : 'bg-stone-200 text-stone-700'
-                      }`}
-                    >
-                      2 B
-                    </button>
-
-                    {/* 3. Left Side Wall */}
-                    <button
-                      type="button"
-                      onClick={() => handleSlotClick('left')}
-                      className={`absolute left-0 top-4.5 bottom-4.5 w-4 rounded text-[8px] font-bold flex items-center justify-center transition-all ${
-                        activeSlot === 'left'
-                          ? 'bg-violet-600 text-white ring-2 ring-violet-400/50'
-                          : photos.left
-                            ? 'bg-emerald-500/85 text-white'
-                            : isDark
-                              ? 'bg-white/12 text-zinc-300'
-                              : 'bg-stone-200 text-stone-700'
-                      }`}
-                    >
-                      L
-                    </button>
-
-                    {/* 4. Right Side Wall */}
-                    <button
-                      type="button"
-                      onClick={() => handleSlotClick('right')}
-                      className={`absolute right-0 top-4.5 bottom-4.5 w-4 rounded text-[8px] font-bold flex items-center justify-center transition-all ${
-                        activeSlot === 'right'
-                          ? 'bg-violet-600 text-white ring-2 ring-violet-400/50'
-                          : photos.right
-                            ? 'bg-emerald-500/85 text-white'
-                            : isDark
-                              ? 'bg-white/12 text-zinc-300'
-                              : 'bg-stone-200 text-stone-700'
-                      }`}
-                    >
-                      R
-                    </button>
-                  </div>
+                  )}
                 </div>
               </div>
 
@@ -1486,7 +1709,8 @@ export function RoomCaptureModal({
           {swapSource && (
             <div className="px-3 py-1.5 rounded-xl bg-violet-500/18 border border-violet-400/40 text-xs font-medium flex items-center justify-between gap-2">
               <span>
-                Tap any wall below to swap it with <strong>{WALL_SLOT_META[swapSource].title}</strong>.
+                Tap any wall below to swap it with{' '}
+                <strong>{getWallSlotDescriptor(swapSource, wallCount).title}</strong>.
               </span>
               <button
                 type="button"
@@ -1498,10 +1722,57 @@ export function RoomCaptureModal({
             </div>
           )}
 
-          {/* 4-Wall Thumbnail Strip with Mini Corner-Detection Overlays & Alignment Feedback */}
+          {/* Room Shape / Extra Wall Controls (4 to 8 Walls) */}
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+            <div className="flex items-center gap-2">
+              <span className="text-[11px] font-semibold">
+                Wall Photos ({wallCount}-Wall Room)
+              </span>
+              {sampleWallCount > 0 && canGenerate && (
+                <span className={`text-[10.5px] ${mutedText}`}>
+                  · {sampleWallCount} unfilled {sampleWallCount === 1 ? 'wall' : 'walls'} will use matching sample walls
+                </span>
+              )}
+            </div>
+            <div className="flex items-center gap-1.5">
+              {wallCount > MIN_ROOM_WALLS && (
+                <button
+                  type="button"
+                  onClick={handleRemoveLastWallSlot}
+                  data-testid="remove-wall-slot-btn"
+                  title="Remove the extra angled wall slot"
+                  className={`px-2 py-1 rounded-lg border text-[10.5px] font-semibold inline-flex items-center gap-1 transition-colors ${btnIdle}`}
+                >
+                  <Minus className="w-3 h-3" aria-hidden="true" />
+                  <span>Remove Wall</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={handleAddWallSlot}
+                disabled={wallCount >= MAX_ROOM_WALLS}
+                data-testid="add-wall-slot-btn"
+                title={
+                  wallCount >= MAX_ROOM_WALLS
+                    ? 'Maximum 8 walls supported'
+                    : 'Add an extra angled/bay wall for 5–8 walled rooms'
+                }
+                className={`px-2.5 py-1 rounded-lg border text-[10.5px] font-semibold inline-flex items-center gap-1 transition-colors disabled:opacity-40 ${
+                  isDark
+                    ? 'bg-violet-500/20 hover:bg-violet-500/32 border-violet-400/45 text-violet-200'
+                    : 'bg-violet-50 hover:bg-violet-100 border-violet-300 text-violet-700'
+                }`}
+              >
+                <Plus className="w-3 h-3" aria-hidden="true" />
+                <span>Add Wall ({wallCount}/{MAX_ROOM_WALLS})</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Multi-Wall Thumbnail Strip (4 to 8 Walls) with Mini Corner-Detection Overlays */}
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2" data-testid="wall-slots-grid">
-            {WALL_SLOT_ORDER.map((slot, idx) => {
-              const meta = WALL_SLOT_META[slot];
+            {activeSlots.map((slot, idx) => {
+              const meta = getWallSlotDescriptor(slot, wallCount);
               const url = photos[slot];
               const quad = cornerQuads[slot];
               const quality = quad ? evaluateWallAlignmentQuality(quad) : null;
@@ -1537,7 +1808,6 @@ export function RoomCaptureModal({
                             alt={meta.title}
                             className="block max-w-full max-h-full w-auto h-auto object-contain"
                           />
-                          {/* Mini Pre-Processing Corner Highlight Overlay on Every Thumbnail */}
                           {quad && (
                             <svg
                               className="absolute inset-0 w-full h-full pointer-events-none"
@@ -1578,6 +1848,11 @@ export function RoomCaptureModal({
                           <span className="text-[10px] font-medium">
                             {idx + 1}. {meta.shortLabel}
                           </span>
+                          {canGenerate && (
+                            <span className="text-[8.5px] font-mono uppercase tracking-wider text-zinc-500">
+                              Auto Sample Wall
+                            </span>
+                          )}
                         </div>
                       )}
                       <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-black/75 text-[9px] font-mono font-bold text-white border border-white/15">
@@ -1597,7 +1872,7 @@ export function RoomCaptureModal({
                             : mutedText
                         }`}
                       >
-                        {url ? (quality ? `${quality.scorePct}%` : 'Scan…') : 'Empty'}
+                        {url ? (quality ? `${quality.scorePct}%` : 'Scan…') : canGenerate ? 'Sample' : 'Empty'}
                       </span>
                     </div>
                   </button>
@@ -1649,11 +1924,46 @@ export function RoomCaptureModal({
         <div
           className={`px-3.5 sm:px-5 py-3 border-t flex flex-wrap items-center justify-between gap-2.5 ${dividerClass}`}
         >
-          <span className={`text-[11px] ${mutedText}`}>
-            {allCaptured
-              ? `All 4 walls aligned (${roomAlignment.overallPct}%) — room height & width auto-calculated.`
-              : `Upload ${4 - capturedCount} more ${4 - capturedCount === 1 ? 'wall' : 'walls'} (1 Front → 2 Back → 3 Left → 4 Right).`}
-          </span>
+          <div className="flex flex-wrap items-center gap-2.5 min-w-0">
+            <button
+              type="button"
+              onClick={() => setDetectObjectsAi((v) => !v)}
+              aria-pressed={detectObjectsAi}
+              data-testid="toggle-ai-objects"
+              title="Use Gemini Vision AI to identify furniture and place 3D objects inside your room"
+              className={`px-2.5 py-1 rounded-lg border text-[11px] font-semibold inline-flex items-center gap-1.5 transition-colors shrink-0 ${
+                detectObjectsAi ? btnActive : btnIdle
+              }`}
+            >
+              <Sparkles className="w-3 h-3" aria-hidden="true" />
+              <span>3D Object AI: {detectObjectsAi ? 'On' : 'Off'}</span>
+            </button>
+
+            {onTriggerImportGlb && (
+              <button
+                type="button"
+                onClick={() => {
+                  stopCamera();
+                  onClose();
+                  onTriggerImportGlb();
+                }}
+                data-testid="modal-import-glb-btn"
+                title="Import an existing .glb or .gltf 3D room scan instead of wall photos"
+                className={`px-2.5 py-1 rounded-lg border text-[11px] font-semibold inline-flex items-center gap-1.5 transition-colors shrink-0 ${btnIdle}`}
+              >
+                <Upload className="w-3 h-3" aria-hidden="true" />
+                <span>Import .glb</span>
+              </button>
+            )}
+
+            <span className={`text-[11px] truncate ${mutedText}`}>
+              {!canGenerate
+                ? 'Upload at least 1 wall photo to generate a 3D room (missing walls become sample walls).'
+                : sampleWallCount > 0
+                  ? `${capturedCount} real ${capturedCount === 1 ? 'wall' : 'walls'} + ${sampleWallCount} sample ${sampleWallCount === 1 ? 'wall' : 'walls'} ready.`
+                  : `All ${wallCount} walls aligned (${roomAlignment.overallPct}%) — ready to build 3D room.`}
+            </span>
+          </div>
 
           <div className="flex items-center gap-2 ml-auto">
             <button
@@ -1667,10 +1977,10 @@ export function RoomCaptureModal({
             <button
               type="button"
               onClick={handleGenerate}
-              disabled={!allCaptured || isGenerating}
+              disabled={!canGenerate || isGenerating}
               data-testid="generate-4wall-room-btn"
               className={`px-4 py-1.5 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition-all ${
-                allCaptured && !isGenerating
+                canGenerate && !isGenerating
                   ? 'bg-violet-600 hover:bg-violet-500 text-white shadow-[0_6px_20px_rgba(124,58,237,0.38)] active:scale-[0.98]'
                   : 'bg-violet-600/35 text-white/55 cursor-not-allowed'
               }`}
@@ -1678,7 +1988,7 @@ export function RoomCaptureModal({
               {isGenerating ? (
                 <>
                   <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
-                  <span>Warping & Merging Room…</span>
+                  <span>{genProgress}</span>
                 </>
               ) : (
                 <span>Generate 3D Room</span>
