@@ -234,11 +234,70 @@ function computeGradientsAndHarris(
 }
 
 /**
- * Pure Computer-Vision Room Wall Corner Detector.
+ * Validates and normalizes AI-detected wall corner points returned by Gemini Vision
+ * so malformed or degenerate coordinates can never break projective homography warping.
+ */
+export function sanitizeAiDetectedWallQuad(raw: {
+  tl?: Partial<WallCornerPoint>;
+  tr?: Partial<WallCornerPoint>;
+  br?: Partial<WallCornerPoint>;
+  bl?: Partial<WallCornerPoint>;
+  confidence?: number;
+}): WallCornerQuad | null {
+  const readPt = (p?: Partial<WallCornerPoint>): WallCornerPoint | null => {
+    if (!p || typeof p.u !== 'number' || typeof p.v !== 'number') return null;
+    if (!Number.isFinite(p.u) || !Number.isFinite(p.v)) return null;
+    return {
+      u: Number(clamp01(p.u, 0.01, 0.99).toFixed(4)),
+      v: Number(clamp01(p.v, 0.01, 0.99).toFixed(4)),
+    };
+  };
+
+  const tl = readPt(raw.tl);
+  const tr = readPt(raw.tr);
+  const br = readPt(raw.br);
+  const bl = readPt(raw.bl);
+  if (!tl || !tr || !br || !bl) return null;
+
+  // Reject inverted, folded, or unrealistically tiny quads
+  if (tr.u - tl.u < 0.22 || br.u - bl.u < 0.22) return null;
+  if (bl.v - tl.v < 0.25 || br.v - tr.v < 0.25) return null;
+
+  // Cross-product convexity check (clockwise winding in image space: u right, v down)
+  const cross = (a: WallCornerPoint, b: WallCornerPoint, c: WallCornerPoint) =>
+    (b.u - a.u) * (c.v - b.v) - (b.v - a.v) * (c.u - b.u);
+  if (
+    cross(tl, tr, br) <= 0.005 ||
+    cross(tr, br, bl) <= 0.005 ||
+    cross(br, bl, tl) <= 0.005 ||
+    cross(bl, tl, tr) <= 0.005
+  ) {
+    return null;
+  }
+
+  const conf =
+    typeof raw.confidence === 'number' && Number.isFinite(raw.confidence)
+      ? Number(Math.max(0.65, Math.min(0.99, raw.confidence)).toFixed(2))
+      : 0.92;
+
+  return {
+    tl,
+    tr,
+    br,
+    bl,
+    depthQuad: computeDefaultDepthQuad({ tl, tr, br, bl }),
+    confidence: conf,
+    source: 'cv-auto',
+  };
+}
+
+/**
+ * High-Accuracy Computer-Vision Room Wall & Ceiling Corner Detector.
  * Combines:
- * 1. Directional Sobel vertical/horizontal architectural edge projections (wall-wall & wall-ceiling/floor creases)
- * 2. Inter-plane RGB illumination/shading discontinuity (distinguishes adjacent side walls, ceiling, and floor)
- * 3. Harris-Stephens 2D corner response refinement around the 4 wall-corner intersections
+ * 1. Macro-slab RGB/luminance plane segmentation across left/right wall regions (immune to vertical wood slats & tile grids)
+ * 2. Perspective-tilted vertical & horizontal crease search (handles tilted phone photos & sloped ceiling lines)
+ * 3. Ceiling low-variance uniformity & brightness scoring (accurately detects faint white-ceiling / painted-wall seams)
+ * 4. Harris-Stephens 2D corner response refinement around the 4 wall-corner intersections
  *
  * Returns the 4 normalized corner points `(tl, tr, br, bl)` framing the primary facing wall.
  */
@@ -251,126 +310,208 @@ export function detectWallCornerQuad(
     return createDefaultCornerQuad();
   }
 
-  const { w, h, luma, r, g, b } = downsampleForAnalysis(rgba, srcW, srcH);
+  const { w, h, luma, r, g, b } = downsampleForAnalysis(rgba, srcW, srcH, 224, 168);
   const { gx, gy, harris, harrisMax } = computeGradientsAndHarris(luma, w, h);
 
-  // 1. Score vertical corner columns on left side [0.02..0.34] and right side [0.66..0.98]
-  const yMid0 = Math.floor(h * 0.2);
-  const yMid1 = Math.floor(h * 0.8);
-  const ySpan = Math.max(1, yMid1 - yMid0);
-  const bandHalf = Math.max(2, Math.round(w * 0.035));
+  // Prefix sums (integral images) for O(1) macro-slab RGB & luminance region averaging
+  const stride = w + 1;
+  const intR = new Float64Array((w + 1) * (h + 1));
+  const intG = new Float64Array((w + 1) * (h + 1));
+  const intB = new Float64Array((w + 1) * (h + 1));
+  const intL = new Float64Array((w + 1) * (h + 1));
+  const intL2 = new Float64Array((w + 1) * (h + 1));
 
-  const scoreVerticalBoundary = (x: number): { total: number; rawSignal: number } => {
+  for (let y = 0; y < h; y++) {
+    let rowR = 0;
+    let rowG = 0;
+    let rowB = 0;
+    let rowL = 0;
+    let rowL2 = 0;
+    const srcRow = y * w;
+    const prevRow = y * stride;
+    const curRow = (y + 1) * stride;
+    for (let x = 0; x < w; x++) {
+      const idx = srcRow + x;
+      rowR += r[idx];
+      rowG += g[idx];
+      rowB += b[idx];
+      const lv = luma[idx];
+      rowL += lv;
+      rowL2 += lv * lv;
+      intR[curRow + x + 1] = intR[prevRow + x + 1] + rowR;
+      intG[curRow + x + 1] = intG[prevRow + x + 1] + rowG;
+      intB[curRow + x + 1] = intB[prevRow + x + 1] + rowB;
+      intL[curRow + x + 1] = intL[prevRow + x + 1] + rowL;
+      intL2[curRow + x + 1] = intL2[prevRow + x + 1] + rowL2;
+    }
+  }
+
+  const boxMeanStats = (x0: number, y0: number, x1: number, y1: number) => {
+    const cx0 = Math.max(0, Math.min(w - 1, x0));
+    const cy0 = Math.max(0, Math.min(h - 1, y0));
+    const cx1 = Math.max(cx0 + 1, Math.min(w, x1));
+    const cy1 = Math.max(cy0 + 1, Math.min(h, y1));
+    const area = (cx1 - cx0) * (cy1 - cy0);
+    const a = cy0 * stride + cx0;
+    const bIdx = cy0 * stride + cx1;
+    const c = cy1 * stride + cx0;
+    const d = cy1 * stride + cx1;
+    const mr = (intR[d] - intR[bIdx] - intR[c] + intR[a]) / area;
+    const mg = (intG[d] - intG[bIdx] - intG[c] + intG[a]) / area;
+    const mb = (intB[d] - intB[bIdx] - intB[c] + intB[a]) / area;
+    const ml = (intL[d] - intL[bIdx] - intL[c] + intL[a]) / area;
+    const ml2 = (intL2[d] - intL2[bIdx] - intL2[c] + intL2[a]) / area;
+    const variance = Math.max(0, ml2 - ml * ml);
+    return { mr, mg, mb, ml, std: Math.sqrt(variance) };
+  };
+
+  // 1. Score vertical wall-wall corner seams on left [0.025..0.40] and right [0.60..0.975]
+  // Uses macro-slab RGB region contrast so periodic wood slats / wall tiles cancel out!
+  const yMid0 = Math.floor(h * 0.22);
+  const yMid1 = Math.floor(h * 0.78);
+  const ySpan = Math.max(1, yMid1 - yMid0);
+  const slabW = Math.max(6, Math.round(w * 0.068));
+
+  const scoreVerticalBoundary = (
+    xTop: number,
+    xBot: number
+  ): { total: number; rawSignal: number } => {
     let vertEdge = 0;
     let continuityHits = 0;
-    let lr = 0,
-      lg = 0,
-      lb = 0,
-      rr = 0,
-      rg = 0,
-      rb = 0,
-      cnt = 0;
-
-    const lx = Math.max(1, x - bandHalf);
-    const rx = Math.min(w - 2, x + bandHalf);
+    let slatNoiseHits = 0;
+    let signedGxSum = 0;
 
     for (let y = yMid0; y < yMid1; y++) {
+      const t = (y - yMid0) / ySpan;
+      const x = Math.round(xTop + (xBot - xTop) * t);
       const idx = y * w + x;
-      const ax = Math.abs(gx[idx]);
+      const dx = gx[idx];
+      const ax = Math.abs(dx);
       const ay = Math.abs(gy[idx]);
-      // Pure vertical architectural edge (suppress diagonal/horizontal clutter)
-      if (ax > ay * 1.25 && ax > 4) {
-        const excess = ax - ay * 0.5;
-        vertEdge += excess;
-        if (ax > 9) continuityHits++;
+      if (ax > ay * 1.2 && ax > 3.5) {
+        vertEdge += Math.min(48, ax - ay * 0.45);
+        signedGxSum += dx;
+        if (ax > 8.5) continuityHits++;
       }
-      const li = y * w + lx;
-      const ri = y * w + rx;
-      lr += r[li];
-      lg += g[li];
-      lb += b[li];
-      rr += r[ri];
-      rg += g[ri];
-      rb += b[ri];
-      cnt++;
+      // Check nearby columns (+/- 3..6px) for repetitive alternating slat edges
+      const xl = Math.max(1, x - 4);
+      const xr = Math.min(w - 2, x + 4);
+      if (Math.abs(gx[y * w + xl]) > 11 && Math.abs(gx[y * w + xr]) > 11) {
+        slatNoiseHits++;
+      }
     }
 
+    const xCenter = Math.round((xTop + xBot) * 0.5);
+    const leftSlab = boxMeanStats(xCenter - slabW - 1, yMid0, xCenter - 1, yMid1);
+    const rightSlab = boxMeanStats(xCenter + 2, yMid0, xCenter + slabW + 2, yMid1);
+    const macroPlaneDiff =
+      (Math.abs(leftSlab.mr - rightSlab.mr) +
+        Math.abs(leftSlab.mg - rightSlab.mg) +
+        Math.abs(leftSlab.mb - rightSlab.mb)) /
+      3;
+
+    // A true architectural corner has consistent sign along height (one wall is brighter than the other)
     const avgVertEdge = vertEdge / ySpan;
     const continuity = continuityHits / ySpan;
-    const planeDiff =
-      cnt > 0
-        ? (Math.abs(lr - rr) + Math.abs(lg - rg) + Math.abs(lb - rb)) / (3 * cnt)
-        : 0;
+    const signCoherence =
+      vertEdge > 1e-3 ? Math.min(1, Math.abs(signedGxSum) / (vertEdge + 1e-3)) : 0;
+    const slatRatio = slatNoiseHits / ySpan;
+    const textureDamping = 1.0 - Math.min(0.62, slatRatio * 0.85);
 
-    const rawSignal = avgVertEdge * 1.45 + continuity * 28 + planeDiff * 0.52;
+    const rawSignal =
+      (avgVertEdge * 1.05 + continuity * 20) * (0.55 + 0.45 * signCoherence) * textureDamping +
+      macroPlaneDiff * 1.15;
     return { total: rawSignal, rawSignal };
   };
 
-  // Find best left vertical room corner (supports both wide walls and narrow corridor end walls up to 40% inward)
-  const leftMinX = Math.max(2, Math.floor(w * 0.025));
-  const leftMaxX = Math.floor(w * 0.4);
-  let bestLeftX = Math.round(w * 0.06);
-  let bestLeftScore = -Infinity;
-  let leftMeanSignal = 0;
-  let leftSamples = 0;
+  const fitVerticalSide = (
+    xMin: number,
+    xMax: number,
+    fallbackU: number,
+    isLeft: boolean
+  ): { uTop: number; uBot: number; prominence: number; peakScore: number } => {
+    const maxTiltX = Math.max(1, Math.round(w * 0.03));
+    const tiltStep = Math.max(1, Math.round(maxTiltX / 2));
+    let bestScore = -Infinity;
+    let bestXTop = Math.round(fallbackU * (w - 1));
+    let bestXBot = bestXTop;
+    let sumSignal = 0;
+    let countSignal = 0;
 
-  for (let x = leftMinX; x <= leftMaxX; x++) {
-    const { total, rawSignal } = scoreVerticalBoundary(x);
-    leftMeanSignal += rawSignal;
-    leftSamples++;
-    const u = x / (w - 1);
-    // Gentle architectural prior allowing narrow corridor corners up to u ~ 0.36
-    const prior = 1.0 - Math.max(0, u - 0.3) * 0.85;
-    const s = total * prior;
-    if (s > bestLeftScore) {
-      bestLeftScore = s;
-      bestLeftX = x;
+    for (let xBase = xMin; xBase <= xMax; xBase++) {
+      for (let dTilt = -maxTiltX; dTilt <= maxTiltX; dTilt += tiltStep) {
+        const xT = xBase - Math.round(dTilt * 0.5);
+        const xB = xBase + Math.round(dTilt * 0.5);
+        if (xT < 2 || xT > w - 3 || xB < 2 || xB > w - 3) continue;
+
+        const { total, rawSignal } = scoreVerticalBoundary(xT, xB);
+        if (dTilt === 0) {
+          sumSignal += rawSignal;
+          countSignal++;
+        }
+        const u = xBase / (w - 1);
+        const prior = isLeft
+          ? 1.0 - Math.max(0, u - 0.3) * 0.82
+          : 1.0 - Math.max(0, 0.7 - u) * 0.82;
+        const tiltPenalty = 1.0 - (Math.abs(dTilt) / Math.max(1, maxTiltX)) * 0.06;
+        const s = total * prior * tiltPenalty;
+        if (s > bestScore) {
+          bestScore = s;
+          bestXTop = xT;
+          bestXBot = xB;
+        }
+      }
     }
-  }
-  const leftAvg = leftSamples > 0 ? leftMeanSignal / leftSamples : 1;
-  const leftProminence = bestLeftScore / (leftAvg + 6);
-  // If no strong vertical crease exists on the left, stay close to photo border so we don't crop wall content
-  const uLeft = leftProminence > 1.32 && bestLeftScore > 13.5 ? bestLeftX / (w - 1) : 0.04;
 
-  // Find best right vertical room corner
-  const rightMinX = Math.ceil(w * 0.6);
-  const rightMaxX = Math.min(w - 3, Math.floor(w * 0.975));
-  let bestRightX = Math.round(w * 0.94);
-  let bestRightScore = -Infinity;
-  let rightMeanSignal = 0;
-  let rightSamples = 0;
-
-  for (let x = rightMinX; x <= rightMaxX; x++) {
-    const { total, rawSignal } = scoreVerticalBoundary(x);
-    rightMeanSignal += rawSignal;
-    rightSamples++;
-    const u = x / (w - 1);
-    const prior = 1.0 - Math.max(0, 0.7 - u) * 0.85;
-    const s = total * prior;
-    if (s > bestRightScore) {
-      bestRightScore = s;
-      bestRightX = x;
+    const avg = countSignal > 0 ? sumSignal / countSignal : 1;
+    const prominence = bestScore / (avg + 6);
+    if (prominence > 1.3 && bestScore > 15) {
+      return {
+        uTop: bestXTop / (w - 1),
+        uBot: bestXBot / (w - 1),
+        prominence,
+        peakScore: bestScore,
+      };
     }
-  }
-  const rightAvg = rightSamples > 0 ? rightMeanSignal / rightSamples : 1;
-  const rightProminence = bestRightScore / (rightAvg + 6);
-  const uRight = rightProminence > 1.32 && bestRightScore > 13.5 ? bestRightX / (w - 1) : 0.96;
+    return {
+      uTop: fallbackU,
+      uBot: fallbackU,
+      prominence: 1.0,
+      peakScore: bestScore,
+    };
+  };
+
+  const leftSide = fitVerticalSide(
+    Math.max(2, Math.floor(w * 0.025)),
+    Math.floor(w * 0.4),
+    0.04,
+    true
+  );
+  const rightSide = fitVerticalSide(
+    Math.ceil(w * 0.6),
+    Math.min(w - 3, Math.floor(w * 0.975)),
+    0.96,
+    false
+  );
+  const uLeft = (leftSide.uTop + leftSide.uBot) * 0.5;
+  const uRight = (rightSide.uTop + rightSide.uBot) * 0.5;
 
   // 2. Fit sloped ceiling line (TL -> TR) and floor/baseboard line (BL -> BR) between uLeft and uRight
   const xSpan0 = Math.max(2, Math.floor(uLeft * (w - 1)));
   const xSpan1 = Math.min(w - 3, Math.ceil(uRight * (w - 1)));
   const xSpanW = Math.max(4, xSpan1 - xSpan0);
-  const vBandHalf = Math.max(2, Math.round(h * 0.035));
+  const slabH = Math.max(5, Math.round(h * 0.055));
 
   const fitHorizontalCrease = (
     vMin: number,
     vMax: number,
-    fallbackV: number
+    fallbackV: number,
+    kind: 'ceiling' | 'floor'
   ): { vLeft: number; vRight: number; prominence: number; peakScore: number } => {
     const y0 = Math.max(2, Math.floor(vMin * (h - 1)));
     const y1 = Math.min(h - 3, Math.ceil(vMax * (h - 1)));
-    const maxTiltPx = Math.max(2, Math.round(h * 0.065));
-    const tiltStep = Math.max(1, Math.round(maxTiltPx / 3));
+    const maxTiltPx = Math.max(2, Math.round(h * (kind === 'ceiling' ? 0.092 : 0.075)));
+    const tiltStep = Math.max(1, Math.round(maxTiltPx / 4));
 
     let bestScore = -Infinity;
     let bestYLeft = Math.round(fallbackV * (h - 1));
@@ -386,48 +527,72 @@ export function detectWallCornerQuad(
 
         let horizEdge = 0;
         let contHits = 0;
-        let ar = 0,
-          ag = 0,
-          ab = 0,
-          br2 = 0,
-          bg2 = 0,
-          bb2 = 0,
-          samples = 0;
+        let signedGySum = 0;
+        let samples = 0;
 
         for (let x = xSpan0; x <= xSpan1; x += 2) {
           const t = (x - xSpan0) / xSpanW;
           const y = Math.round(yL + (yR - yL) * t);
           const idx = y * w + x;
           const ax = Math.abs(gx[idx]);
-          const ay = Math.abs(gy[idx]);
-          if (ay > ax * 1.25 && ay > 4) {
-            horizEdge += ay - ax * 0.5;
-            if (ay > 8.5) contHits++;
+          const dy = gy[idx];
+          const ay = Math.abs(dy);
+          if (ay > ax * 1.15 && ay > 3.2) {
+            horizEdge += Math.min(48, ay - ax * 0.45);
+            signedGySum += dy;
+            if (ay > 7.5) contHits++;
           }
-          const ya = Math.max(1, y - vBandHalf);
-          const yb = Math.min(h - 2, y + vBandHalf);
-          const ia = ya * w + x;
-          const ib = yb * w + x;
-          ar += r[ia];
-          ag += g[ia];
-          ab += b[ia];
-          br2 += r[ib];
-          bg2 += g[ib];
-          bb2 += b[ib];
           samples++;
         }
 
         const avgEdge = samples > 0 ? horizEdge / samples : 0;
         const cont = samples > 0 ? contHits / samples : 0;
-        const planeDiff =
-          samples > 0
-            ? (Math.abs(ar - br2) + Math.abs(ag - bg2) + Math.abs(ab - bb2)) / (3 * samples)
-            : 0;
-        // Mild preference for near-level lines unless tilted perspective is clearly stronger
-        const tiltPenalty = 1.0 - (Math.abs(dTilt) / Math.max(1, maxTiltPx)) * 0.08;
-        const score = (avgEdge * 1.45 + cont * 26 + planeDiff * 0.5) * tiltPenalty;
-        sumScore += score;
-        countScore++;
+        const signCoherence =
+          horizEdge > 1e-3 ? Math.min(1, Math.abs(signedGySum) / (horizEdge + 1e-3)) : 0;
+
+        // Macro-slab contrast across the horizontal seam (averaged in 3 horizontal thirds so tilted lines stay accurate)
+        let macroPlaneDiff = 0;
+        let ceilingBonus = 0;
+        for (let seg = 0; seg < 3; seg++) {
+          const sx0 = Math.round(xSpan0 + (xSpanW * seg) / 3);
+          const sx1 = Math.round(xSpan0 + (xSpanW * (seg + 1)) / 3);
+          const segT = (seg + 0.5) / 3;
+          const segY = Math.round(yL + (yR - yL) * segT);
+          const above = boxMeanStats(sx0, segY - slabH - 1, sx1, segY - 1);
+          const below = boxMeanStats(sx0, segY + 2, sx1, segY + slabH + 2);
+          const diff =
+            (Math.abs(above.mr - below.mr) +
+              Math.abs(above.mg - below.mg) +
+              Math.abs(above.mb - below.mb)) /
+            3;
+          macroPlaneDiff += diff / 3;
+
+          if (kind === 'ceiling') {
+            // Ceilings are typically smoother (lower std) and lighter than the wall below
+            const smoothness = Math.max(0, 1 - above.std / 36);
+            const brighterCeiling = above.ml > below.ml + 4 ? 1 : 0.25;
+            ceilingBonus += (smoothness * 6.5 * brighterCeiling) / 3;
+          }
+        }
+
+        const tiltPenalty = 1.0 - (Math.abs(dTilt) / Math.max(1, maxTiltPx)) * 0.06;
+        // Mild preference for higher ceiling lines (closer to top of wall rather than picture frames mid-wall)
+        const vPosPrior =
+          kind === 'ceiling'
+            ? 1.0 - Math.max(0, yBase / h - 0.26) * 0.55
+            : 1.0;
+
+        const score =
+          ((avgEdge * 1.15 + cont * 22) * (0.55 + 0.45 * signCoherence) +
+            macroPlaneDiff * 1.05 +
+            ceilingBonus) *
+          tiltPenalty *
+          vPosPrior;
+
+        if (dTilt === 0) {
+          sumScore += score;
+          countScore++;
+        }
         if (score > bestScore) {
           bestScore = score;
           bestYLeft = yL;
@@ -438,7 +603,9 @@ export function detectWallCornerQuad(
 
     const avg = countScore > 0 ? sumScore / countScore : 1;
     const prominence = bestScore / (avg + 6);
-    if (prominence > 1.3 && bestScore > 13) {
+    const minProm = kind === 'ceiling' ? 1.24 : 1.3;
+    const minScore = kind === 'ceiling' ? 12.5 : 14;
+    if (prominence > minProm && bestScore > minScore) {
       return {
         vLeft: bestYLeft / (h - 1),
         vRight: bestYRight / (h - 1),
@@ -454,14 +621,15 @@ export function detectWallCornerQuad(
     };
   };
 
-  const topLine = fitHorizontalCrease(0.025, 0.34, 0.05);
+  const topLine = fitHorizontalCrease(0.02, 0.36, 0.05, 'ceiling');
   // Keep bottom boundary calm and near the lower wall edge so floor clutter/furniture (e.g. sofa backrests)
   // on close walls does not truncate the wall height upward, while narrow far end-walls still detect elevated floor lines.
   const approxUSpan = uRight - uLeft;
-  const botSearchMinV = approxUSpan > 0.72 ? 0.82 : 0.74;
-  const botLine = fitHorizontalCrease(botSearchMinV, 0.975, 0.945);
-  const needsStrongerBotEvidence = approxUSpan > 0.72 && (botLine.vLeft < 0.87 || botLine.vRight < 0.87);
-  const botPromThreshold = needsStrongerBotEvidence ? 1.85 : 1.48;
+  const botSearchMinV = approxUSpan > 0.72 ? 0.82 : 0.72;
+  const botLine = fitHorizontalCrease(botSearchMinV, 0.975, 0.945, 'floor');
+  const needsStrongerBotEvidence =
+    approxUSpan > 0.72 && (botLine.vLeft < 0.87 || botLine.vRight < 0.87);
+  const botPromThreshold = needsStrongerBotEvidence ? 1.9 : 1.42;
   const effectiveBotVLeft =
     botLine.prominence > botPromThreshold && botLine.peakScore > 17 ? botLine.vLeft : 0.945;
   const effectiveBotVRight =
@@ -474,8 +642,8 @@ export function detectWallCornerQuad(
   ): { point: WallCornerPoint; harrisNorm: number } => {
     const cx = Math.round(uInit * (w - 1));
     const cy = Math.round(vInit * (h - 1));
-    const rx = Math.max(3, Math.round(w * 0.045));
-    const ry = Math.max(3, Math.round(h * 0.045));
+    const rx = Math.max(3, Math.round(w * 0.042));
+    const ry = Math.max(3, Math.round(h * 0.042));
 
     let bestX = cx;
     let bestY = cy;
@@ -488,7 +656,7 @@ export function detectWallCornerQuad(
         if (resp <= 0.03) continue;
         const distSq =
           ((x - cx) / Math.max(1, rx)) ** 2 + ((y - cy) / Math.max(1, ry)) ** 2;
-        const score = resp * Math.exp(-distSq * 1.15);
+        const score = resp * Math.exp(-distSq * 1.25);
         if (score > bestScore) {
           bestScore = score;
           bestX = x;
@@ -499,9 +667,8 @@ export function detectWallCornerQuad(
     }
 
     if (peakNorm > 0.08) {
-      // Blend 65% toward Harris peak so line intersection + 2D corner lock reinforce each other
-      const u = clamp01((cx * 0.35 + bestX * 0.65) / (w - 1), 0.015, 0.985);
-      const v = clamp01((cy * 0.35 + bestY * 0.65) / (h - 1), 0.015, 0.985);
+      const u = clamp01((cx * 0.4 + bestX * 0.6) / (w - 1), 0.015, 0.985);
+      const v = clamp01((cy * 0.4 + bestY * 0.6) / (h - 1), 0.015, 0.985);
       return { point: { u: Number(u.toFixed(4)), v: Number(v.toFixed(4)) }, harrisNorm: peakNorm };
     }
     return {
@@ -513,10 +680,10 @@ export function detectWallCornerQuad(
     };
   };
 
-  const tlR = refineWithHarris(uLeft, topLine.vLeft);
-  const trR = refineWithHarris(uRight, topLine.vRight);
-  const brR = refineWithHarris(uRight, effectiveBotVRight);
-  const blR = refineWithHarris(uLeft, effectiveBotVLeft);
+  const tlR = refineWithHarris(leftSide.uTop, topLine.vLeft);
+  const trR = refineWithHarris(rightSide.uTop, topLine.vRight);
+  const brR = refineWithHarris(rightSide.uBot, effectiveBotVRight);
+  const blR = refineWithHarris(leftSide.uBot, effectiveBotVLeft);
 
   // 4. Enforce geometric sanity & strict quad convexity
   const tl = { ...tlR.point };
@@ -542,8 +709,8 @@ export function detectWallCornerQuad(
   }
 
   const avgProminence =
-    (Math.min(2.6, leftProminence) +
-      Math.min(2.6, rightProminence) +
+    (Math.min(2.6, leftSide.prominence) +
+      Math.min(2.6, rightSide.prominence) +
       Math.min(2.6, topLine.prominence) +
       Math.min(2.2, Math.max(1.2, botLine.prominence))) /
     4;

@@ -4,6 +4,9 @@
   "functions": {
     "api/room/detect-objects.ts": {
       "maxDuration": 30
+    },
+    "api/room/detect-wall-corners.ts": {
+      "maxDuration": 20
     }
   },
   "rewrites": [

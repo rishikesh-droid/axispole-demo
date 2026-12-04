@@ -583,17 +583,29 @@ export function InspectorCallout({
                       )}
                       <span>3D Objects ({roomReplica.objects.length})</span>
                     </button>
-                  ) : roomReplica.fourWallRoom.aiObjectDetectionStatus?.error ? (
+                  ) : roomReplica.fourWallRoom.aiObjectDetectionStatus?.engine === 'gemini-vision' ? (
                     <span
                       className={`px-1.5 py-0.5 rounded-md border text-[9.5px] font-medium whitespace-nowrap ${
                         isDark
-                          ? 'border-white/12 bg-white/[0.04] text-zinc-400'
-                          : 'border-stone-300 bg-stone-100 text-stone-600'
+                          ? 'border-emerald-400/30 bg-emerald-500/10 text-emerald-300'
+                          : 'border-emerald-300 bg-emerald-50 text-emerald-700'
+                      }`}
+                      title="Gemini Vision analyzed your room and found open floor space with no blocking furniture"
+                      data-testid="hud-objects-status"
+                    >
+                      AI Scan: Clear Room
+                    </span>
+                  ) : roomReplica.fourWallRoom.aiObjectDetectionStatus?.error ? (
+                    <span
+                      className={`px-1.5 py-0.5 rounded-md border text-[9.5px] font-medium whitespace-nowrap max-w-[200px] truncate ${
+                        isDark
+                          ? 'border-amber-400/35 bg-amber-500/15 text-amber-200'
+                          : 'border-amber-300 bg-amber-50 text-amber-800'
                       }`}
                       title={roomReplica.fourWallRoom.aiObjectDetectionStatus.error}
                       data-testid="hud-objects-status"
                     >
-                      AI Objects: Off
+                      AI Off · {roomReplica.fourWallRoom.aiObjectDetectionStatus.error}
                     </span>
                   ) : null}
 

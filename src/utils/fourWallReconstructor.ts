@@ -21,6 +21,7 @@ import {
   computeDepthExpansionFromQuad,
   detectWallCornerQuad,
   mergeFourWarpedWallsSeamlessly,
+  sanitizeAiDetectedWallQuad,
   scaleCornerQuad,
   warpWallWithHomography,
 } from './cvCornerWarp';
@@ -876,6 +877,81 @@ export async function detectCornerQuadFromDataUrl(dataUrl: string): Promise<Wall
   return quad;
 }
 
+interface DetectWallCornersApiResponse {
+  ok?: boolean;
+  configured?: boolean;
+  tl?: { u: number; v: number };
+  tr?: { u: number; v: number };
+  br?: { u: number; v: number };
+  bl?: { u: number; v: number };
+  confidence?: number;
+}
+
+/**
+ * Calls the server-side Gemini Vision architectural corner detector (/api/room/detect-wall-corners)
+ * on a compact scaled JPEG to lock exact ceiling, floor/baseboard, and perpendicular wall corners
+ * even on challenging slatted/tiled/cluttered rooms. Returns null gracefully if offline or unconfigured.
+ */
+export async function refineWallCornerQuadWithAi(
+  dataUrl: string,
+  wallLabel?: string
+): Promise<WallCornerQuad | null> {
+  if (typeof fetch !== 'function' || typeof document === 'undefined') {
+    return null;
+  }
+
+  let compactDataUrl = dataUrl;
+  try {
+    const img = await loadImageElement(dataUrl);
+    const naturalW = img.naturalWidth || 640;
+    const naturalH = img.naturalHeight || 480;
+    const maxDim = 640;
+    const scale = Math.min(1, maxDim / Math.max(naturalW, naturalH));
+    const dw = Math.max(120, Math.round(naturalW * scale));
+    const dh = Math.max(96, Math.round(naturalH * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = dw;
+    canvas.height = dh;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      ctx.drawImage(img, 0, 0, dw, dh);
+      compactDataUrl = canvas.toDataURL('image/jpeg', 0.8);
+    }
+  } catch {
+    return null;
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 14_000);
+  try {
+    const res = await fetch('/api/room/detect-wall-corners', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        imageDataUrl: compactDataUrl,
+        wallLabel: wallLabel || 'Room Wall',
+      }),
+      signal: controller.signal,
+    });
+    if (!res.ok) return null;
+    const data = (await res.json().catch(() => ({}))) as DetectWallCornersApiResponse;
+    if (!data.ok || !data.tl || !data.tr || !data.br || !data.bl) {
+      return null;
+    }
+    return sanitizeAiDetectedWallQuad({
+      tl: data.tl,
+      tr: data.tr,
+      br: data.br,
+      bl: data.bl,
+      confidence: data.confidence,
+    });
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
 async function loadAnyWallSourceBuffer(
   slot: AnyWallSlotId,
   dataUrl: string,
@@ -975,6 +1051,9 @@ interface DetectObjectsApiResponse {
   roomType?: string;
   floorMaterial?: RoomReplicaFloorMaterial;
   floorColor?: string;
+  estimatedRoomWidthM?: number;
+  estimatedRoomDepthM?: number;
+  estimatedCeilingHeightCm?: number;
   objects?: RawDetectedWallObject[];
   error?: string;
 }
@@ -1000,6 +1079,9 @@ async function requestAiRoomObjects(payload: {
       roomType?: string;
       floorMaterial?: RoomReplicaFloorMaterial;
       floorColor?: string;
+      estimatedRoomWidthM?: number;
+      estimatedRoomDepthM?: number;
+      estimatedCeilingHeightCm?: number;
       objects: RawDetectedWallObject[];
     }
   | { ok: false; error: string }
@@ -1008,7 +1090,7 @@ async function requestAiRoomObjects(payload: {
     return { ok: false, error: 'AI object detection unavailable in this environment.' };
   }
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 24_000);
+  const timeout = setTimeout(() => controller.abort(), 28_000);
   try {
     const res = await fetch('/api/room/detect-objects', {
       method: 'POST',
@@ -1028,6 +1110,9 @@ async function requestAiRoomObjects(payload: {
       roomType: data.roomType,
       floorMaterial: data.floorMaterial,
       floorColor: data.floorColor,
+      estimatedRoomWidthM: data.estimatedRoomWidthM,
+      estimatedRoomDepthM: data.estimatedRoomDepthM,
+      estimatedCeilingHeightCm: data.estimatedCeilingHeightCm,
       objects: Array.isArray(data.objects) ? data.objects : [],
     };
   } catch (err) {
@@ -1288,18 +1373,24 @@ export async function buildMultiWallRoomReplica(
     }
   }
 
-  // 6. Optional Server-Side Gemini Vision 3D Object Detection (~2-4s)
+  // 6. Optional Server-Side Gemini Vision 3D Object Detection + Room Dimension Calibration (~2-5s)
   let detectedObjects: RoomReplicaObject[] = [];
   let detectedRoomType: string | undefined;
   let floorMaterial: RoomReplicaFloorMaterial = 'concrete';
   let floorColorHex = '#d5d8de';
+  let finalRoomWidthM = dims.roomWidthM;
+  let finalRoomDepthM = dims.roomDepthM;
+  let finalCeilingHeightCm = dims.ceilingHeightCm;
+  let finalPolygonVertices = dims.layout.vertices;
+  let finalLayoutEdges = dims.layout.edges;
+  let finalWallSegments = wallSegments;
   let aiObjectDetectionStatus: FourWallRoomData['aiObjectDetectionStatus'] = {
     engine: 'none',
     detectedCount: 0,
   };
 
   if (options?.detectObjects !== false && visionWallPayloads.length > 0) {
-    options?.onProgress?.('Detecting 3D furniture & room objects…');
+    options?.onProgress?.('Measuring room & detecting 3D objects…');
     const aiRes = await requestAiRoomObjects({
       roomWidthM: dims.roomWidthM,
       roomDepthM: dims.roomDepthM,
@@ -1308,10 +1399,77 @@ export async function buildMultiWallRoomReplica(
       walls: visionWallPayloads,
     });
     if (aiRes.ok) {
+      // Apply AI-calibrated room dimensions when plausible (fixes wide-angle photo stretching!)
+      const hasValidW =
+        typeof aiRes.estimatedRoomWidthM === 'number' &&
+        Number.isFinite(aiRes.estimatedRoomWidthM) &&
+        aiRes.estimatedRoomWidthM >= 1.8 &&
+        aiRes.estimatedRoomWidthM <= 10.5;
+      const hasValidD =
+        typeof aiRes.estimatedRoomDepthM === 'number' &&
+        Number.isFinite(aiRes.estimatedRoomDepthM) &&
+        aiRes.estimatedRoomDepthM >= 1.8 &&
+        aiRes.estimatedRoomDepthM <= 10.5;
+      const hasValidH =
+        typeof aiRes.estimatedCeilingHeightCm === 'number' &&
+        Number.isFinite(aiRes.estimatedCeilingHeightCm) &&
+        aiRes.estimatedCeilingHeightCm >= 214 &&
+        aiRes.estimatedCeilingHeightCm <= 434;
+
+      if (hasValidW) {
+        finalRoomWidthM = Number(aiRes.estimatedRoomWidthM!.toFixed(2));
+      }
+      if (hasValidD) {
+        finalRoomDepthM = Number(aiRes.estimatedRoomDepthM!.toFixed(2));
+      }
+      if (hasValidH) {
+        finalCeilingHeightCm = Math.round(aiRes.estimatedCeilingHeightCm!);
+      }
+
+      if (hasValidW || hasValidD) {
+        const scaleX = finalRoomWidthM / Math.max(0.5, dims.roomWidthM);
+        const scaleZ = finalRoomDepthM / Math.max(0.5, dims.roomDepthM);
+        finalPolygonVertices = dims.layout.vertices.map((v) => ({
+          x: Number((v.x * scaleX).toFixed(3)),
+          z: Number((v.z * scaleZ).toFixed(3)),
+        }));
+        finalLayoutEdges = dims.layout.edges.map((e) => {
+          const sx = Number((e.startX * scaleX).toFixed(3));
+          const sz = Number((e.startZ * scaleZ).toFixed(3));
+          const ex = Number((e.endX * scaleX).toFixed(3));
+          const ez = Number((e.endZ * scaleZ).toFixed(3));
+          const len = Number(Math.hypot(ex - sx, ez - sz).toFixed(3));
+          return {
+            ...e,
+            startX: sx,
+            startZ: sz,
+            endX: ex,
+            endZ: ez,
+            lengthM: Math.max(0.5, len),
+            centerX: Number(((sx + ex) * 0.5).toFixed(3)),
+            centerZ: Number(((sz + ez) * 0.5).toFixed(3)),
+          };
+        });
+        finalWallSegments = wallSegments.map((seg, idx) => {
+          const updated = finalLayoutEdges[idx];
+          if (!updated) return seg;
+          return {
+            ...seg,
+            startX: updated.startX,
+            startZ: updated.startZ,
+            endX: updated.endX,
+            endZ: updated.endZ,
+            lengthM: updated.lengthM,
+            centerX: updated.centerX,
+            centerZ: updated.centerZ,
+          };
+        });
+      }
+
       detectedObjects = mapWallAnchoredObjectsToRoom(
         aiRes.objects,
-        dims.layout.edges,
-        dims.ceilingHeightCm
+        finalLayoutEdges,
+        finalCeilingHeightCm
       );
       detectedRoomType = aiRes.roomType;
       if (aiRes.floorMaterial) floorMaterial = aiRes.floorMaterial;
@@ -1330,7 +1488,7 @@ export async function buildMultiWallRoomReplica(
   }
 
   const ceilingColorHex = averageHexColors(realCeilingHexes, '#f3f4f6');
-  const backWallHex = wallSegments[0]?.dominantHex ?? ambientWallHex;
+  const backWallHex = finalWallSegments[0]?.dominantHex ?? ambientWallHex;
   const leftWallHex = walls.left?.dominantHex ?? backWallHex;
   const cvAvgConfidence = Math.round((confSum / Math.max(1, capturedCount)) * 100);
   const compassAligned = activeSlots.some(
@@ -1340,9 +1498,9 @@ export async function buildMultiWallRoomReplica(
   const fourWallRoom: FourWallRoomData = {
     walls,
     capturedCount,
-    estimatedWidthM: dims.roomWidthM,
-    estimatedDepthM: dims.roomDepthM,
-    estimatedCeilingCm: dims.ceilingHeightCm,
+    estimatedWidthM: finalRoomWidthM,
+    estimatedDepthM: finalRoomDepthM,
+    estimatedCeilingCm: finalCeilingHeightCm,
     floorColorHex,
     ceilingColorHex,
     lensFovDeg: Math.round(effectiveLensFov),
@@ -1352,8 +1510,8 @@ export async function buildMultiWallRoomReplica(
     cvAvgConfidence,
     wallCount: clampedWallCount,
     sampleWallCount,
-    polygonVertices: dims.layout.vertices,
-    wallSegments,
+    polygonVertices: finalPolygonVertices,
+    wallSegments: finalWallSegments,
     aiObjectDetectionStatus,
   };
 
@@ -1366,15 +1524,15 @@ export async function buildMultiWallRoomReplica(
         : `${capturedCount}-Wall CV Room`);
 
   const previewUrl =
-    wallSegments.find((s) => !s.isSampleWall)?.sourceDataUrl ?? wallSegments[0]?.sourceDataUrl;
+    finalWallSegments.find((s) => !s.isSampleWall)?.sourceDataUrl ?? finalWallSegments[0]?.sourceDataUrl;
 
   return {
     roomType: roomTypeLabel,
-    summary: `3D room from ${capturedCount}/${clampedWallCount} walls${sampleWallCount > 0 ? ` (${sampleWallCount} sample)` : ''} (${dims.roomWidthM.toFixed(1)}m × ${dims.roomDepthM.toFixed(1)}m × ${(dims.ceilingHeightCm / 100).toFixed(2)}m H${detectedObjects.length > 0 ? `, ${detectedObjects.length} 3D objects` : ''}).`,
+    summary: `3D room from ${capturedCount}/${clampedWallCount} walls${sampleWallCount > 0 ? ` (${sampleWallCount} sample)` : ''} (${finalRoomWidthM.toFixed(1)}m × ${finalRoomDepthM.toFixed(1)}m × ${(finalCeilingHeightCm / 100).toFixed(2)}m H${detectedObjects.length > 0 ? `, ${detectedObjects.length} 3D objects` : ''}).`,
     capturedAt: new Date().toISOString(),
-    roomWidthM: dims.roomWidthM,
-    roomDepthM: dims.roomDepthM,
-    ceilingHeightCm: dims.ceilingHeightCm,
+    roomWidthM: finalRoomWidthM,
+    roomDepthM: finalRoomDepthM,
+    ceilingHeightCm: finalCeilingHeightCm,
     floorMaterial,
     floorColor: floorColorHex,
     wallColor: backWallHex,

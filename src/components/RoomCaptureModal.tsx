@@ -42,6 +42,7 @@ import {
   buildMultiWallRoomReplica,
   detectCornerQuadAndAspectFromDataUrl,
   estimateMultiWallDimensions,
+  refineWallCornerQuadWithAi,
 } from '../utils/fourWallReconstructor';
 import { prewarmRoomWallImageCache } from '../three/roomReplicaBuilder';
 import {
@@ -211,6 +212,9 @@ export function RoomCaptureModal({
   const [genError, setGenError] = useState<string | null>(null);
   const [draggingHandle, setDraggingHandle] = useState<DragHandleTarget | null>(null);
   const [isDetectingCorners, setIsDetectingCorners] = useState(false);
+  const [aiCornerLockedSlots, setAiCornerLockedSlots] = useState<
+    Partial<Record<AnyWallSlotId, boolean>>
+  >({});
   const [wallAspects, setWallAspects] = useState<Partial<Record<AnyWallSlotId, number>>>({});
 
   // Phone Compass & Tilt Sensor State
@@ -228,6 +232,8 @@ export function RoomCaptureModal({
   const previewImgRef = useRef<HTMLImageElement | null>(null);
   const liveCompassRef = useRef<CompassReading | null>(null);
   const manualSlotSelectUntilRef = useRef<number>(0);
+  const cornerDetectGenRef = useRef<Partial<Record<AnyWallSlotId, number>>>({});
+  const detectingSlotsRef = useRef<Set<AnyWallSlotId>>(new Set());
 
   // Refs for smooth, zero-stale-closure window-level corner pin dragging
   const activeSlotRef = useRef<AnyWallSlotId>(activeSlot);
@@ -297,18 +303,35 @@ export function RoomCaptureModal({
 
   const runCvCornerDetection = useCallback(
     async (slot: AnyWallSlotId, dataUrl: string) => {
+      const gen = (cornerDetectGenRef.current[slot] ?? 0) + 1;
+      cornerDetectGenRef.current[slot] = gen;
+      detectingSlotsRef.current.add(slot);
+      setIsDetectingCorners(true);
+      setAiCornerLockedSlots((prev) => ({ ...prev, [slot]: false }));
       try {
-        setIsDetectingCorners(true);
+        // Phase 1 (<15ms): Upgraded local macro-slab & texture-suppressed CV for instant corner pins
         const { quad, aspectRatio } = await detectCornerQuadAndAspectFromDataUrl(dataUrl);
+        if (cornerDetectGenRef.current[slot] !== gen) return;
         onChangeCornerQuads((prev) => ({ ...prev, [slot]: quad }));
         setWallAspects((prev) => ({ ...prev, [slot]: aspectRatio }));
+
+        // Phase 2: Live Gemini Vision architectural wall & ceiling seam refinement (gracefully skipped if unconfigured)
+        const wallTitle = getWallSlotDescriptor(slot, wallCount).title;
+        const aiQuad = await refineWallCornerQuadWithAi(dataUrl, wallTitle);
+        if (aiQuad && cornerDetectGenRef.current[slot] === gen) {
+          onChangeCornerQuads((prev) => ({ ...prev, [slot]: aiQuad }));
+          setAiCornerLockedSlots((prev) => ({ ...prev, [slot]: true }));
+        }
       } catch {
         // Fallback handled inside buildMultiWallRoomReplica
       } finally {
-        setIsDetectingCorners(false);
+        detectingSlotsRef.current.delete(slot);
+        if (detectingSlotsRef.current.size === 0) {
+          setIsDetectingCorners(false);
+        }
       }
     },
-    [onChangeCornerQuads]
+    [onChangeCornerQuads, wallCount]
   );
 
   // Automatically detect corners & image aspects for any loaded wall photo
@@ -316,7 +339,11 @@ export function RoomCaptureModal({
     if (!open) return;
     for (const slot of activeSlots) {
       const url = photos[slot];
-      if (url && (!cornerQuads[slot] || wallAspects[slot] === undefined)) {
+      if (
+        url &&
+        (!cornerQuads[slot] || wallAspects[slot] === undefined) &&
+        !detectingSlotsRef.current.has(slot)
+      ) {
         void runCvCornerDetection(slot, url);
       }
     }
@@ -685,7 +712,14 @@ export function RoomCaptureModal({
         setActiveSlot(updatedSlots[0].slot);
       }
 
-      // Run fast CV corner detection across all uploaded wall photos in parallel
+      // Phase 1 (<15ms): Fast upgraded local CV across all uploaded wall photos in parallel
+      const batchGens: Partial<Record<AnyWallSlotId, number>> = {};
+      for (const { slot } of updatedSlots) {
+        const nextGen = (cornerDetectGenRef.current[slot] ?? 0) + 1;
+        cornerDetectGenRef.current[slot] = nextGen;
+        batchGens[slot] = nextGen;
+        detectingSlotsRef.current.add(slot);
+      }
       setIsDetectingCorners(true);
       const detectedPairs = await Promise.all(
         updatedSlots.map(async ({ slot, url }) => {
@@ -700,7 +734,9 @@ export function RoomCaptureModal({
       onChangeCornerQuads((prev) => {
         const merged = { ...prev };
         for (const [slot, res] of detectedPairs) {
-          if (res) merged[slot] = res.quad;
+          if (res && cornerDetectGenRef.current[slot] === batchGens[slot]) {
+            merged[slot] = res.quad;
+          }
         }
         return merged;
       });
@@ -711,8 +747,27 @@ export function RoomCaptureModal({
         }
         return merged;
       });
-      setIsDetectingCorners(false);
+
+      // Phase 2: Refine wall & ceiling corners via Gemini Vision in parallel without blocking pins
+      await Promise.all(
+        updatedSlots.map(async ({ slot, url }) => {
+          try {
+            const wallTitle = getWallSlotDescriptor(slot, wallCount).title;
+            const aiQuad = await refineWallCornerQuadWithAi(url, wallTitle);
+            if (aiQuad && cornerDetectGenRef.current[slot] === batchGens[slot]) {
+              onChangeCornerQuads((prev) => ({ ...prev, [slot]: aiQuad }));
+              setAiCornerLockedSlots((prev) => ({ ...prev, [slot]: true }));
+            }
+          } finally {
+            detectingSlotsRef.current.delete(slot);
+          }
+        })
+      );
+      if (detectingSlotsRef.current.size === 0) {
+        setIsDetectingCorners(false);
+      }
     } catch {
+      detectingSlotsRef.current.clear();
       setIsDetectingCorners(false);
       setGenError('Could not load one or more selected images.');
     } finally {
@@ -724,6 +779,10 @@ export function RoomCaptureModal({
     (kind: 'wall' | 'depth', ck: CornerKey) => (e: ReactPointerEvent<HTMLButtonElement>) => {
       e.preventDefault();
       e.stopPropagation();
+      // Cancel any in-flight AI corner refinement for this slot so user drags always win
+      const slot = activeSlotRef.current;
+      cornerDetectGenRef.current[slot] = (cornerDetectGenRef.current[slot] ?? 0) + 1;
+      setAiCornerLockedSlots((prev) => ({ ...prev, [slot]: false }));
       setDraggingHandle({ kind, key: ck });
     };
 
@@ -987,7 +1046,9 @@ export function RoomCaptureModal({
                       <span>
                         {activeQuad.source === 'user-adjusted'
                           ? `Aligned ${activeQuality.scorePct}%`
-                          : `${activeQuality.label} ${activeQuality.scorePct}%`}
+                          : aiCornerLockedSlots[activeSlot]
+                            ? `AI Locked ${activeQuality.scorePct}%`
+                            : `${activeQuality.label} ${activeQuality.scorePct}%`}
                       </span>
                     </span>
                   ) : (
@@ -1014,11 +1075,15 @@ export function RoomCaptureModal({
                         onClick={() => void runCvCornerDetection(activeSlot, activePhoto)}
                         disabled={isDetectingCorners}
                         data-testid="auto-cv-corners-btn"
-                        title="Re-run automatic CV corner detection on this wall"
-                        className="px-2 py-1 rounded-lg bg-white/10 hover:bg-white/20 border border-emerald-400/40 text-emerald-200 text-[10.5px] font-semibold inline-flex items-center gap-1 transition-colors whitespace-nowrap"
+                        title="Re-run high-accuracy AI + CV wall & ceiling corner detection on this wall"
+                        className="px-2 py-1 rounded-lg bg-white/10 hover:bg-white/20 disabled:opacity-60 border border-emerald-400/40 text-emerald-200 text-[10.5px] font-semibold inline-flex items-center gap-1 transition-colors whitespace-nowrap"
                       >
-                        <Scan className="w-3 h-3" aria-hidden="true" />
-                        <span>Auto CV</span>
+                        {isDetectingCorners ? (
+                          <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                        ) : (
+                          <Scan className="w-3 h-3" aria-hidden="true" />
+                        )}
+                        <span>{isDetectingCorners ? 'Detecting…' : 'Auto AI+CV'}</span>
                       </button>
                     </>
                   )}

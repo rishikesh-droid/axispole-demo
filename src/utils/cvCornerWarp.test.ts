@@ -7,6 +7,7 @@ import {
   evaluateRoomAlignmentSummary,
   evaluateWallAlignmentQuality,
   mergeFourWarpedWallsSeamlessly,
+  sanitizeAiDetectedWallQuad,
   scaleCornerQuad,
   solveHomography,
   warpWallWithHomography,
@@ -318,3 +319,117 @@ test('evaluateWallAlignmentQuality scores clean aligned quads higher than skewed
   assert.equal(summary.evaluatedCount, 4);
   assert.equal(summary.grade, 'excellent');
 });
+
+test('detectWallCornerQuad resists high-contrast vertical wood slats and locks onto outer room corners', () => {
+  const w = 240;
+  const h = 180;
+  const truth = { uL: 0.14, uR: 0.86, vT: 0.16, vB: 0.84 };
+  const img = new Uint8ClampedArray(w * h * 4);
+  for (let y = 0; y < h; y++) {
+    const v = y / (h - 1);
+    for (let x = 0; x < w; x++) {
+      const u = x / (w - 1);
+      const o = (y * w + x) * 4;
+      let r: number;
+      let g: number;
+      let b: number;
+      if (v < truth.vT) {
+        r = 242;
+        g = 243;
+        b = 246;
+      } else if (v > truth.vB) {
+        r = 228;
+        g = 226;
+        b = 222;
+      } else if (u < truth.uL || u > truth.uR) {
+        // Cool gray concrete side walls
+        r = 164;
+        g = 168;
+        b = 176;
+      } else {
+        // High-contrast vertical wood slats every 6px (dark shadow groove vs warm walnut slat)
+        const slatIdx = Math.floor(x / 3);
+        const isGroove = slatIdx % 2 === 0;
+        r = isGroove ? 42 : 148;
+        g = isGroove ? 28 : 96;
+        b = isGroove ? 20 : 62;
+      }
+      img[o] = r;
+      img[o + 1] = g;
+      img[o + 2] = b;
+      img[o + 3] = 255;
+    }
+  }
+
+  const detected = detectWallCornerQuad(img, w, h);
+  assert.ok(
+    Math.abs(detected.tl.u - truth.uL) < 0.06,
+    `Slatted wall TL.u snapped to slat instead of corner: got ${detected.tl.u}, expected ~${truth.uL}`
+  );
+  assert.ok(
+    Math.abs(detected.tr.u - truth.uR) < 0.06,
+    `Slatted wall TR.u snapped to slat instead of corner: got ${detected.tr.u}, expected ~${truth.uR}`
+  );
+  assert.ok(
+    Math.abs(detected.tl.v - truth.vT) < 0.06,
+    `Slatted wall ceiling TL.v mismatch: got ${detected.tl.v}, expected ~${truth.vT}`
+  );
+});
+
+test('detectWallCornerQuad finds faint white ceiling seam instead of mid-wall logo or artwork', () => {
+  const w = 240;
+  const h = 180;
+  const truth = { uL: 0.15, uR: 0.85, vT: 0.15, vB: 0.85 };
+  const img = makeSyntheticPerspectiveRoomWall(w, h, truth, [202, 200, 196]);
+  // Add a bright blue wall logo / framed art across v = 0.28..0.46, u = 0.32..0.68
+  for (let y = Math.floor(h * 0.28); y < Math.floor(h * 0.46); y++) {
+    for (let x = Math.floor(w * 0.32); x < Math.floor(w * 0.68); x++) {
+      const o = (y * w + x) * 4;
+      img[o] = 28;
+      img[o + 1] = 104;
+      img[o + 2] = 235;
+    }
+  }
+
+  const detected = detectWallCornerQuad(img, w, h);
+  const avgTopV = (detected.tl.v + detected.tr.v) * 0.5;
+  assert.ok(
+    Math.abs(avgTopV - truth.vT) < 0.06,
+    `Expected ceiling line near ${truth.vT}, got ${avgTopV}`
+  );
+});
+
+test('sanitizeAiDetectedWallQuad validates perspective quads and rejects degenerate or inverted corners', () => {
+  const valid = sanitizeAiDetectedWallQuad({
+    tl: { u: 0.12, v: 0.14 },
+    tr: { u: 0.88, v: 0.11 },
+    br: { u: 0.9, v: 0.86 },
+    bl: { u: 0.1, v: 0.84 },
+    confidence: 0.93,
+  });
+  assert.ok(valid, 'Expected valid AI quad to pass sanitization');
+  assert.equal(valid!.source, 'cv-auto');
+  assert.ok(valid!.confidence >= 0.85);
+  assert.ok(valid!.depthQuad, 'Expected depthQuad to be initialized on AI quad');
+
+  // Inverted top/bottom corners should be rejected
+  const inverted = sanitizeAiDetectedWallQuad({
+    tl: { u: 0.15, v: 0.85 },
+    tr: { u: 0.85, v: 0.85 },
+    br: { u: 0.85, v: 0.15 },
+    bl: { u: 0.15, v: 0.15 },
+    confidence: 0.9,
+  });
+  assert.equal(inverted, null);
+
+  // Tiny quad (<20% span) should be rejected
+  const tiny = sanitizeAiDetectedWallQuad({
+    tl: { u: 0.45, v: 0.45 },
+    tr: { u: 0.55, v: 0.45 },
+    br: { u: 0.55, v: 0.55 },
+    bl: { u: 0.45, v: 0.55 },
+    confidence: 0.9,
+  });
+  assert.equal(tiny, null);
+});
+
