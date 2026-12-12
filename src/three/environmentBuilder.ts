@@ -15,6 +15,10 @@ import {
   computeEffectiveVaultRad,
   getWallClearanceMarginM,
 } from '../utils/poleConfig';
+import {
+  getPolygonEdges,
+  isDefaultRectangularRoom,
+} from '../utils/roomPolygon';
 import { formatFeetInches } from '../data/xpoleCatalog';
 import type { ProceduralTextureSet } from './proceduralTextures';
 import { createRoomReplicaRig } from './roomReplicaBuilder';
@@ -24,6 +28,7 @@ export interface FloorPoleMarker {
   z: number;
   mount: BaseMountId;
   isSelected: boolean;
+  hasClearanceViolation?: boolean;
 }
 
 export interface EnvironmentRigHandle {
@@ -80,14 +85,19 @@ export function createEnvironmentRig(
   scene.add(proSpotLight.target);
 
   // Back rim directional light to sculpt pole silhouette
-  const rimLight = new THREE.DirectionalLight(0xcbe0ff, 0.9);
+  const rimLight = new THREE.DirectionalLight(0xcbe0ff, 0.95);
   rimLight.position.set(-2.8, 3.2, -3.2);
   scene.add(rimLight);
 
+  // Soft front-overhead fill light so zooming out or viewing large studios never darkens walls/floor
+  const fillLight = new THREE.DirectionalLight(0xf6f9ff, 0.8);
+  fillLight.position.set(-1.8, 5.2, 5.6);
+  scene.add(fillLight);
+
   // Dual architectural neon accent PointLights (left violet-magenta, right electric cyan)
-  const neonLeftLight = new THREE.PointLight(0xd946ef, 0, 7.5, 1.6);
-  const neonRightLight = new THREE.PointLight(0x22d3ee, 0, 7.5, 1.6);
-  const neonCoveLight = new THREE.PointLight(0x818cf8, 0, 8.0, 1.8);
+  const neonLeftLight = new THREE.PointLight(0xd946ef, 0, 14.0, 1.35);
+  const neonRightLight = new THREE.PointLight(0x22d3ee, 0, 14.0, 1.35);
+  const neonCoveLight = new THREE.PointLight(0x818cf8, 0, 15.0, 1.4);
   scene.add(neonLeftLight, neonRightLight, neonCoveLight);
 
   // Softbox RectAreaLights on GPU devices for clean vertical specular streaks on brass/steel
@@ -209,6 +219,17 @@ export function createEnvironmentRig(
     color: 0x22d3ee,
     transparent: true,
     opacity: 0.72,
+    depthWrite: false,
+    polygonOffset: true,
+    polygonOffsetFactor: -1,
+    polygonOffsetUnits: -1,
+  });
+
+  const clearanceRingAlertMat = new THREE.MeshBasicMaterial({
+    map: textures.clearanceRing,
+    color: 0xef4444,
+    transparent: true,
+    opacity: 0.9,
     depthWrite: false,
     polygonOffset: true,
     polygonOffsetFactor: -1,
@@ -536,43 +557,129 @@ export function createEnvironmentRig(
 
   group.add(studioFeatureGroup);
 
-  // --- HOME LOFT ENVIRONMENT PROPS (Minimalist Oak Bench + Framed Gallery Canvas + Warm Floor Sconce) ---
-  const homeFeatureGroup = new THREE.Group();
-  const benchSeat = new THREE.Mesh(new THREE.BoxGeometry(1.18, 0.044, 0.36), woodSlatMat);
-  benchSeat.position.set(0, 0.42, 0);
-  benchSeat.castShadow = true;
-  benchSeat.receiveShadow = true;
-  const benchLegGeo = new THREE.BoxGeometry(0.036, 0.4, 0.3);
-  const benchLegL = new THREE.Mesh(benchLegGeo, trackMetalMat);
-  benchLegL.position.set(-0.48, 0.2, 0);
-  const benchLegR = new THREE.Mesh(benchLegGeo, trackMetalMat);
-  benchLegR.position.set(0.48, 0.2, 0);
+  // --- CUSTOM MULTI-WALL POLYGON ARCHITECTURAL ROOM (5–10 walls or user-dragged corners) ---
+  const customPolyGroup = new THREE.Group();
+  customPolyGroup.name = 'XPole_CustomPolygonRoom';
+  customPolyGroup.visible = false;
+  group.add(customPolyGroup);
 
-  const artFrame = new THREE.Mesh(new THREE.BoxGeometry(1.05, 1.28, 0.026), trackMetalMat);
-  artFrame.position.set(0, 1.48, -0.16);
-  const artCanvas = new THREE.Mesh(
-    new THREE.PlaneGeometry(0.97, 1.2),
-    new THREE.MeshStandardMaterial({ color: 0xefeae1, roughness: 0.92 })
-  );
-  artCanvas.position.set(0, 1.48, -0.145);
-  const artArc = new THREE.Mesh(
-    new THREE.CircleGeometry(0.28, 32),
-    new THREE.MeshStandardMaterial({ color: 0xb98d60, roughness: 0.85 })
-  );
-  artArc.position.set(0, 1.5, -0.142);
+  const polyWallMat = new THREE.MeshStandardMaterial({
+    color: 0xdcd9d1,
+    roughness: 0.84,
+    metalness: 0.02,
+    side: THREE.FrontSide,
+  });
+  const polyCeilingMat = new THREE.MeshStandardMaterial({
+    color: 0xe5e2da,
+    roughness: 0.88,
+    metalness: 0.02,
+    side: THREE.FrontSide,
+  });
+  const polyFloorMat = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    map: textures.studioWoodAlbedo,
+    bumpMap: textures.woodBump,
+    bumpScale: 0.0045,
+    roughness: 0.44,
+    metalness: 0.04,
+    side: THREE.DoubleSide,
+  });
+  const polyOutlineMat = new THREE.LineBasicMaterial({
+    color: 0x6d28d9,
+    transparent: true,
+    opacity: 0.38,
+  });
+  let customPolyKey = '';
 
-  // Subtle vertical warm LED accent wall sconce beside artwork
-  const homeSconce = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.01, 0.01, 1.15, 12),
-    neonTubeLeftMat
-  );
-  homeSconce.position.set(0.72, 1.48, -0.14);
+  function clearCustomPolyGroup(): void {
+    while (customPolyGroup.children.length > 0) {
+      const child = customPolyGroup.children[0];
+      customPolyGroup.remove(child);
+      if (child instanceof THREE.Mesh || child instanceof THREE.Line) {
+        child.geometry.dispose();
+      }
+    }
+    customPolyKey = '';
+  }
 
-  homeFeatureGroup.add(benchSeat, benchLegL, benchLegR, artFrame, artCanvas, artArc, homeSconce);
-  group.add(homeFeatureGroup);
+  function rebuildCustomPolyRoom(
+    polygon: { x: number; z: number }[],
+    H: number
+  ): void {
+    const key = `${H.toFixed(3)}|${polygon.map((p) => `${p.x.toFixed(3)},${p.z.toFixed(3)}`).join(';')}`;
+    if (customPolyKey === key) return;
+    clearCustomPolyGroup();
+    customPolyKey = key;
+
+    // 1. Wood floor ShapeGeometry in (x, -z) rotated -PI/2 around X -> maps to (x, 0, z)
+    const floorShape = new THREE.Shape();
+    polygon.forEach((p, idx) => {
+      if (idx === 0) floorShape.moveTo(p.x, -p.z);
+      else floorShape.lineTo(p.x, -p.z);
+    });
+    floorShape.closePath();
+
+    const floorGeo = new THREE.ShapeGeometry(floorShape);
+    // Normalize UVs in world meters so plank scale matches rectangular studio
+    const fPos = floorGeo.attributes.position as THREE.BufferAttribute;
+    const fUv = floorGeo.attributes.uv as THREE.BufferAttribute;
+    for (let i = 0; i < fPos.count; i++) {
+      fUv.setXY(i, fPos.getX(i) * 0.42, fPos.getY(i) * 0.42);
+    }
+    fUv.needsUpdate = true;
+
+    const polyFloor = new THREE.Mesh(floorGeo, polyFloorMat);
+    polyFloor.rotation.x = -Math.PI / 2;
+    polyFloor.receiveShadow = true;
+    customPolyGroup.add(polyFloor);
+
+    // 2. Ceiling ShapeGeometry at y = H with downward FrontSide normal (cutaway from above!)
+    const ceilShape = new THREE.Shape();
+    polygon.forEach((p, idx) => {
+      if (idx === 0) ceilShape.moveTo(p.x, p.z);
+      else ceilShape.lineTo(p.x, p.z);
+    });
+    ceilShape.closePath();
+    const ceilGeo = new THREE.ShapeGeometry(ceilShape);
+    const polyCeil = new THREE.Mesh(ceilGeo, polyCeilingMat);
+    polyCeil.rotation.x = Math.PI / 2;
+    polyCeil.position.y = H;
+    customPolyGroup.add(polyCeil);
+
+    // 3. Per-edge inward-facing architectural walls + baseboards (FrontSide auto-cutaway on front walls!)
+    const edges = getPolygonEdges(polygon);
+    for (const edge of edges) {
+      const wallGeo = new THREE.PlaneGeometry(edge.lengthM, H);
+      const wallMesh = new THREE.Mesh(wallGeo, polyWallMat);
+      wallMesh.position.set(edge.midX, H * 0.5, edge.midZ);
+      wallMesh.rotation.y = Math.atan2(edge.inwardNormalX, edge.inwardNormalZ);
+      wallMesh.receiveShadow = true;
+      customPolyGroup.add(wallMesh);
+
+      const baseGeo = new THREE.PlaneGeometry(edge.lengthM, 0.085);
+      const baseMesh = new THREE.Mesh(baseGeo, baseboardMat);
+      baseMesh.position.set(
+        edge.midX + edge.inwardNormalX * 0.008,
+        0.0425,
+        edge.midZ + edge.inwardNormalZ * 0.008
+      );
+      baseMesh.rotation.y = Math.atan2(edge.inwardNormalX, edge.inwardNormalZ);
+      customPolyGroup.add(baseMesh);
+    }
+
+    // 4. Crisp architectural floor & ceiling perimeter outlines
+    const floorPts = polygon.map((p) => new THREE.Vector3(p.x, 0.008, p.z));
+    floorPts.push(floorPts[0].clone());
+    const topPts = polygon.map((p) => new THREE.Vector3(p.x, H, p.z));
+    topPts.push(topPts[0].clone());
+    customPolyGroup.add(
+      new THREE.Line(new THREE.BufferGeometry().setFromPoints(floorPts), polyOutlineMat),
+      new THREE.Line(new THREE.BufferGeometry().setFromPoints(topPts), polyOutlineMat)
+    );
+  }
 
   // --- SCANNED 3D ROOM REPLICA FURNITURE & ARCHITECTURAL RIG ---
-  const roomReplicaRig = createRoomReplicaRig(group, onAssetLoaded);
+  const roomReplicaRig = createRoomReplicaRig(group, onAssetLoaded, textures);
 
   // --- SUBTLE ARCHITECTURAL 3D ROOM DIMENSION ARROWS (Width, Length, Height) ---
   const roomDimGroup = new THREE.Group();
@@ -737,6 +844,27 @@ export function createEnvironmentRig(
     renderer: THREE.WebGLRenderer
   ): void {
     const isHome = env === 'home';
+    const span = Math.max(W, D);
+    const fogNear = Math.max(38, span * 3.8);
+    const fogFar = Math.max(120, span * 9.5);
+
+    // Scale shadow camera frustum and surround apron dynamically for large studios (up to 20m × 20m)
+    const shHalf = Math.max(4.6, span * 0.72);
+    keyLight.shadow.camera.left = -shHalf;
+    keyLight.shadow.camera.right = shHalf;
+    keyLight.shadow.camera.top = Math.max(6.4, H + span * 0.55);
+    keyLight.shadow.camera.bottom = -shHalf * 0.55;
+    keyLight.shadow.camera.far = Math.max(24, span * 2.8);
+    keyLight.shadow.camera.updateProjectionMatrix();
+
+    const apronScale = Math.max(1.8, (span * 4.5) / 34);
+    apronMesh.scale.set(apronScale, apronScale, 1);
+
+    const lightDist = Math.max(14, span * 1.45);
+    neonLeftLight.distance = lightDist;
+    neonRightLight.distance = lightDist;
+    neonCoveLight.distance = lightDist + 2;
+    proSpotLight.distance = Math.max(18, span * 1.65);
 
     // Position architectural neon point lights near the mirror light tubes & ceiling cove
     const lightMirrorScaleX = Math.max(0.38, Math.min(1.0, (W - 0.34) / 2.74));
@@ -745,41 +873,46 @@ export function createEnvironmentRig(
     neonCoveLight.position.set(-W / 2 + 0.5, H - 0.28, 0.2);
 
     if (preset === 'studio-daylight') {
-      const bg = isHome ? 0xddd6ca : 0xe2dfd8;
+      const bg = isHome ? 0xe6e2da : 0xe3e0d9;
       scene.background = new THREE.Color(bg);
-      scene.fog = new THREE.Fog(bg, 10, 26);
-      renderer.toneMappingExposure = 1.02;
+      // Zero fog in daylight so zooming out NEVER dims or darkens the studio!
+      scene.fog = null;
+      renderer.toneMappingExposure = 1.09;
 
-      apronMat.color.setHex(isHome ? 0xd0c7b9 : 0xd5d2ca);
-      wallMat.color.setHex(isHome ? 0xd9d0c3 : 0xdcd9d1);
-      ceilingSoffitMat.color.setHex(0xe5e2da);
-      baseboardMat.color.setHex(0xc4bfb6);
+      apronMat.color.setHex(isHome ? 0xd8d3c9 : 0xd5d2ca);
+      wallMat.color.setHex(isHome ? 0xece7de : 0xdedbd3);
+      ceilingSoffitMat.color.setHex(isHome ? 0xf3efe8 : 0xe8e5dd);
+      baseboardMat.color.setHex(isHome ? 0xd3cbbd : 0xc4bfb6);
 
-      hemiLight.color.setHex(0xeaf2fc);
-      hemiLight.groundColor.setHex(0xa69b8d);
-      hemiLight.intensity = 0.72;
+      hemiLight.color.setHex(0xf2f7ff);
+      hemiLight.groundColor.setHex(isHome ? 0xb5a693 : 0xa99e90);
+      hemiLight.intensity = 0.95;
 
-      keyLight.color.setHex(0xfff6ea);
-      keyLight.intensity = 1.65;
-      keyLight.position.set(3.2, 4.6, 3.6);
-      keyLight.shadow.intensity = 0.75;
+      keyLight.color.setHex(0xfff7ec);
+      keyLight.intensity = 1.78;
+      keyLight.position.set(Math.max(3.6, span * 0.72), Math.max(5.6, H + span * 0.45), Math.max(4.0, span * 0.76));
+      keyLight.shadow.intensity = 0.7;
 
-      rimLight.color.setHex(0xd4e6ff);
-      rimLight.intensity = 0.85;
+      fillLight.color.setHex(0xf6f9ff);
+      fillLight.intensity = 0.88;
+      fillLight.position.set(-Math.max(2.2, span * 0.45), Math.max(4.8, H + 2.2), Math.max(5.0, span * 0.95));
+
+      rimLight.color.setHex(0xd8e9ff);
+      rimLight.intensity = 0.95;
 
       proSpotLight.intensity = 0;
 
       // Subtle architectural warm-white daylight LED strip glow
       neonTubeLeftMat.color.setHex(0xfffbeb);
       neonTubeLeftMat.emissive.setHex(0xfde68a);
-      neonTubeLeftMat.emissiveIntensity = 0.9;
+      neonTubeLeftMat.emissiveIntensity = 0.95;
       neonTubeRightMat.color.setHex(0xfffbeb);
       neonTubeRightMat.emissive.setHex(0xfde68a);
-      neonTubeRightMat.emissiveIntensity = 0.9;
+      neonTubeRightMat.emissiveIntensity = 0.95;
       neonCoveMat.color.setHex(0xffffff);
       neonCoveMat.emissive.setHex(0xfef3c7);
-      neonCoveMat.emissiveIntensity = 0.75;
-      spotLensMat.emissiveIntensity = 0.4;
+      neonCoveMat.emissiveIntensity = 0.8;
+      spotLensMat.emissiveIntensity = 0.45;
 
       neonLeftLight.intensity = 0;
       neonRightLight.intensity = 0;
@@ -787,43 +920,45 @@ export function createEnvironmentRig(
 
       if (softboxLeft) {
         softboxLeft.color.setHex(0xfff8ee);
-        softboxLeft.intensity = 1.8;
+        softboxLeft.intensity = 2.0;
       }
       if (softboxRight) {
         softboxRight.color.setHex(0xdbeafe);
-        softboxRight.intensity = 1.3;
+        softboxRight.intensity = 1.5;
       }
     } else if (preset === 'mood-neon') {
-      // Luxury Mood / Night Neon Studio
-      const bg = 0x0e1017;
+      // Luxury Mood / Night Neon Studio (brightened so zoomed-out views stay rich & readable)
+      const bg = 0x10131c;
       scene.background = new THREE.Color(bg);
-      scene.fog = new THREE.Fog(bg, 8.5, 22);
-      renderer.toneMappingExposure = 1.12;
+      scene.fog = new THREE.Fog(bg, fogNear, fogFar);
+      renderer.toneMappingExposure = 1.18;
 
-      apronMat.color.setHex(0x0b0c12);
-      wallMat.color.setHex(isHome ? 0x1d1c24 : 0x181a24);
-      ceilingSoffitMat.color.setHex(0x13151e);
-      baseboardMat.color.setHex(0x111218);
+      apronMat.color.setHex(0x0d1018);
+      wallMat.color.setHex(isHome ? 0x242330 : 0x1e2130);
+      ceilingSoffitMat.color.setHex(0x181b27);
+      baseboardMat.color.setHex(0x141620);
 
-      hemiLight.color.setHex(0x6366f1);
-      hemiLight.groundColor.setHex(0x27192d);
-      hemiLight.intensity = 0.42;
+      hemiLight.color.setHex(0x818cf8);
+      hemiLight.groundColor.setHex(0x362442);
+      hemiLight.intensity = 0.72;
 
-      // Soft moody top-front key light so pole form stays richly sculpted
-      keyLight.color.setHex(0xe9d5ff);
-      keyLight.intensity = 0.85;
-      keyLight.position.set(2.2, 4.2, 3.2);
+      keyLight.color.setHex(0xf3e8ff);
+      keyLight.intensity = 1.25;
+      keyLight.position.set(Math.max(2.6, span * 0.55), Math.max(4.8, H + span * 0.4), Math.max(3.6, span * 0.7));
       keyLight.shadow.intensity = 0.65;
 
+      fillLight.color.setHex(0xdbeafe);
+      fillLight.intensity = 0.56;
+      fillLight.position.set(-Math.max(2.0, span * 0.4), Math.max(4.5, H + 1.8), Math.max(4.5, span * 0.85));
+
       rimLight.color.setHex(0x38bdf8);
-      rimLight.intensity = 1.45;
+      rimLight.intensity = 1.55;
 
       proSpotLight.color.setHex(0xf5d0fe);
-      proSpotLight.intensity = 1.8;
+      proSpotLight.intensity = 2.2;
       proSpotLight.position.set(0.4, H - 0.12, 1.25);
       proSpotLight.target.position.set(0, H * 0.45, 0);
 
-      // Vibrant architectural magenta-violet + electric cyan studio neon tubes
       neonTubeLeftMat.color.setHex(0xf5d0fe);
       neonTubeLeftMat.emissive.setHex(0xd946ef);
       neonTubeLeftMat.emissiveIntensity = 3.2;
@@ -837,51 +972,53 @@ export function createEnvironmentRig(
       spotLensMat.emissiveIntensity = 1.6;
 
       neonLeftLight.color.setHex(0xd946ef);
-      neonLeftLight.intensity = 3.6;
+      neonLeftLight.intensity = 4.2;
       neonRightLight.color.setHex(0x22d3ee);
-      neonRightLight.intensity = 3.6;
+      neonRightLight.intensity = 4.2;
       neonCoveLight.color.setHex(0x8b5cf6);
-      neonCoveLight.intensity = 2.0;
+      neonCoveLight.intensity = 2.5;
 
       if (softboxLeft) {
         softboxLeft.color.setHex(0xe879f9);
-        softboxLeft.intensity = 3.4;
+        softboxLeft.intensity = 3.6;
       }
       if (softboxRight) {
         softboxRight.color.setHex(0x22d3ee);
-        softboxRight.intensity = 3.2;
+        softboxRight.intensity = 3.4;
       }
     } else if (preset === 'sunset-flow') {
       // Sunset Flow: Warm golden-hour boutique pole-fitness & flexibility studio
-      const bg = 0x1a1216;
+      const bg = 0x1d1419;
       scene.background = new THREE.Color(bg);
-      scene.fog = new THREE.Fog(bg, 9.0, 24);
-      renderer.toneMappingExposure = 1.12;
+      scene.fog = new THREE.Fog(bg, fogNear, fogFar);
+      renderer.toneMappingExposure = 1.18;
 
-      apronMat.color.setHex(0x140e12);
-      wallMat.color.setHex(isHome ? 0x2d2020 : 0x281c20);
-      ceilingSoffitMat.color.setHex(0x1f1519);
-      baseboardMat.color.setHex(0x1a1215);
+      apronMat.color.setHex(0x171015);
+      wallMat.color.setHex(isHome ? 0x332425 : 0x2f2126);
+      ceilingSoffitMat.color.setHex(0x251a1f);
+      baseboardMat.color.setHex(0x1e1519);
 
-      hemiLight.color.setHex(0xfda4af);
-      hemiLight.groundColor.setHex(0x451a1d);
-      hemiLight.intensity = 0.56;
+      hemiLight.color.setHex(0xfecdd3);
+      hemiLight.groundColor.setHex(0x522227);
+      hemiLight.intensity = 0.82;
 
-      // Golden-hour slanted sun key light washing warm amber across the studio
-      keyLight.color.setHex(0xffc999);
-      keyLight.intensity = 1.72;
-      keyLight.position.set(3.4, 3.6, 3.1);
-      keyLight.shadow.intensity = 0.72;
+      keyLight.color.setHex(0xffd2a6);
+      keyLight.intensity = 1.95;
+      keyLight.position.set(Math.max(3.6, span * 0.65), Math.max(4.4, H + span * 0.35), Math.max(3.6, span * 0.68));
+      keyLight.shadow.intensity = 0.7;
+
+      fillLight.color.setHex(0xffedd5);
+      fillLight.intensity = 0.58;
+      fillLight.position.set(-Math.max(2.0, span * 0.4), Math.max(4.4, H + 1.8), Math.max(4.5, span * 0.85));
 
       rimLight.color.setHex(0xfb7185);
-      rimLight.intensity = 1.28;
+      rimLight.intensity = 1.4;
 
       proSpotLight.color.setHex(0xffedd5);
-      proSpotLight.intensity = 2.4;
+      proSpotLight.intensity = 2.6;
       proSpotLight.position.set(0.65, H - 0.12, 1.3);
       proSpotLight.target.position.set(0, H * 0.44, 0);
 
-      // Rose-coral & sunset-amber vertical LED bars flanking the mirror
       neonTubeLeftMat.color.setHex(0xffe4e6);
       neonTubeLeftMat.emissive.setHex(0xf43f5e);
       neonTubeLeftMat.emissiveIntensity = 2.9;
@@ -895,51 +1032,53 @@ export function createEnvironmentRig(
       spotLensMat.emissiveIntensity = 2.0;
 
       neonLeftLight.color.setHex(0xf43f5e);
-      neonLeftLight.intensity = 3.2;
+      neonLeftLight.intensity = 3.8;
       neonRightLight.color.setHex(0xfb923c);
-      neonRightLight.intensity = 3.4;
+      neonRightLight.intensity = 4.0;
       neonCoveLight.color.setHex(0xf59e0b);
-      neonCoveLight.intensity = 1.7;
+      neonCoveLight.intensity = 2.1;
 
       if (softboxLeft) {
         softboxLeft.color.setHex(0xfda4af);
-        softboxLeft.intensity = 2.9;
+        softboxLeft.intensity = 3.1;
       }
       if (softboxRight) {
         softboxRight.color.setHex(0xfdba74);
-        softboxRight.intensity = 3.1;
+        softboxRight.intensity = 3.3;
       }
     } else if (preset === 'cyber-pulse') {
       // Cyber Pulse: High-energy athletic pole-fitness club (emerald-mint & glacier cyan)
-      const bg = 0x0b1216;
+      const bg = 0x0e171c;
       scene.background = new THREE.Color(bg);
-      scene.fog = new THREE.Fog(bg, 9.0, 24);
-      renderer.toneMappingExposure = 1.1;
+      scene.fog = new THREE.Fog(bg, fogNear, fogFar);
+      renderer.toneMappingExposure = 1.16;
 
-      apronMat.color.setHex(0x080e12);
-      wallMat.color.setHex(isHome ? 0x162026 : 0x131d23);
-      ceilingSoffitMat.color.setHex(0x0e161b);
-      baseboardMat.color.setHex(0x0d1318);
+      apronMat.color.setHex(0x0b1217);
+      wallMat.color.setHex(isHome ? 0x1c2830 : 0x19252d);
+      ceilingSoffitMat.color.setHex(0x131d24);
+      baseboardMat.color.setHex(0x11191f);
 
-      hemiLight.color.setHex(0x6ee7b7);
-      hemiLight.groundColor.setHex(0x0f252a);
-      hemiLight.intensity = 0.5;
+      hemiLight.color.setHex(0x86efac);
+      hemiLight.groundColor.setHex(0x16333a);
+      hemiLight.intensity = 0.78;
 
-      // Crisp neutral athletic training key light so pole & form stay ultra-readable
-      keyLight.color.setHex(0xe6fff9);
-      keyLight.intensity = 1.62;
-      keyLight.position.set(2.5, 4.5, 3.3);
-      keyLight.shadow.intensity = 0.78;
+      keyLight.color.setHex(0xecfffb);
+      keyLight.intensity = 1.88;
+      keyLight.position.set(Math.max(3.0, span * 0.58), Math.max(4.8, H + span * 0.4), Math.max(3.6, span * 0.7));
+      keyLight.shadow.intensity = 0.72;
+
+      fillLight.color.setHex(0xd1fae5);
+      fillLight.intensity = 0.56;
+      fillLight.position.set(-Math.max(2.0, span * 0.4), Math.max(4.4, H + 1.8), Math.max(4.5, span * 0.85));
 
       rimLight.color.setHex(0x2dd4bf);
-      rimLight.intensity = 1.55;
+      rimLight.intensity = 1.65;
 
       proSpotLight.color.setHex(0xccfbf1);
-      proSpotLight.intensity = 2.8;
+      proSpotLight.intensity = 3.0;
       proSpotLight.position.set(0.5, H - 0.1, 1.3);
       proSpotLight.target.position.set(0, H * 0.44, 0);
 
-      // Electric emerald-mint + glacier cyan fitness studio LED bars
       neonTubeLeftMat.color.setHex(0xd1fae5);
       neonTubeLeftMat.emissive.setHex(0x10b981);
       neonTubeLeftMat.emissiveIntensity = 3.1;
@@ -953,51 +1092,53 @@ export function createEnvironmentRig(
       spotLensMat.emissiveIntensity = 2.1;
 
       neonLeftLight.color.setHex(0x10b981);
-      neonLeftLight.intensity = 3.5;
+      neonLeftLight.intensity = 4.0;
       neonRightLight.color.setHex(0x06b6d4);
-      neonRightLight.intensity = 3.5;
+      neonRightLight.intensity = 4.0;
       neonCoveLight.color.setHex(0x14b8a6);
-      neonCoveLight.intensity = 1.9;
+      neonCoveLight.intensity = 2.3;
 
       if (softboxLeft) {
         softboxLeft.color.setHex(0x34d399);
-        softboxLeft.intensity = 2.8;
+        softboxLeft.intensity = 3.0;
       }
       if (softboxRight) {
         softboxRight.color.setHex(0x38bdf8);
-        softboxRight.intensity = 3.1;
+        softboxRight.intensity = 3.3;
       }
     } else {
-      // Professional Spotlight (Theatrical high-contrast architectural stage)
-      const bg = 0x111114;
+      // Professional Spotlight (Theatrical high-contrast architectural stage, clearly lit even zoomed out)
+      const bg = 0x15161b;
       scene.background = new THREE.Color(bg);
-      scene.fog = new THREE.Fog(bg, 8.0, 20);
-      renderer.toneMappingExposure = 1.08;
+      scene.fog = new THREE.Fog(bg, fogNear, fogFar);
+      renderer.toneMappingExposure = 1.16;
 
-      apronMat.color.setHex(0x0c0c0f);
-      wallMat.color.setHex(0x1b1c20);
-      ceilingSoffitMat.color.setHex(0x141519);
-      baseboardMat.color.setHex(0x121316);
+      apronMat.color.setHex(0x101116);
+      wallMat.color.setHex(0x23252c);
+      ceilingSoffitMat.color.setHex(0x1b1d23);
+      baseboardMat.color.setHex(0x16181d);
 
-      hemiLight.color.setHex(0x94a3b8);
-      hemiLight.groundColor.setHex(0x241e18);
-      hemiLight.intensity = 0.24;
+      hemiLight.color.setHex(0xcbd5e1);
+      hemiLight.groundColor.setHex(0x342c24);
+      hemiLight.intensity = 0.56;
 
-      // Crisp dramatic directional shadow caster mimicking theatrical follow-spot
-      keyLight.color.setHex(0xffe7c2);
-      keyLight.intensity = 2.55;
-      keyLight.position.set(1.6, 4.8, 2.2);
-      keyLight.shadow.intensity = 0.95;
+      keyLight.color.setHex(0xffe9c8);
+      keyLight.intensity = 2.65;
+      keyLight.position.set(Math.max(2.2, span * 0.45), Math.max(5.0, H + span * 0.4), Math.max(3.0, span * 0.6));
+      keyLight.shadow.intensity = 0.86;
+
+      fillLight.color.setHex(0xf1f5f9);
+      fillLight.intensity = 0.48;
+      fillLight.position.set(-Math.max(2.0, span * 0.4), Math.max(4.4, H + 1.8), Math.max(4.5, span * 0.85));
 
       rimLight.color.setHex(0xbae6fd);
-      rimLight.intensity = 1.55;
+      rimLight.intensity = 1.65;
 
       proSpotLight.color.setHex(0xfff0d4);
       proSpotLight.intensity = 6.5;
       proSpotLight.position.set(0.75, H - 0.1, 1.35);
       proSpotLight.target.position.set(0, H * 0.42, 0);
 
-      // Warm champagne gold subtle studio accent strips
       neonTubeLeftMat.color.setHex(0xfef3c7);
       neonTubeLeftMat.emissive.setHex(0xd97706);
       neonTubeLeftMat.emissiveIntensity = 1.6;
@@ -1011,10 +1152,10 @@ export function createEnvironmentRig(
       spotLensMat.emissiveIntensity = 3.5;
 
       neonLeftLight.color.setHex(0xf59e0b);
-      neonLeftLight.intensity = 1.1;
+      neonLeftLight.intensity = 1.6;
       neonRightLight.color.setHex(0xf59e0b);
-      neonRightLight.intensity = 1.1;
-      neonCoveLight.intensity = 0;
+      neonRightLight.intensity = 1.6;
+      neonCoveLight.intensity = 0.6;
 
       if (softboxLeft) {
         softboxLeft.color.setHex(0xffe6bd);
@@ -1022,7 +1163,7 @@ export function createEnvironmentRig(
       }
       if (softboxRight) {
         softboxRight.color.setHex(0xcbe0ff);
-        softboxRight.intensity = 1.6;
+        softboxRight.intensity = 1.8;
       }
     }
   }
@@ -1105,14 +1246,20 @@ export function createEnvironmentRig(
           : 1.02;
     }
 
-    // Show studio box shell only when NOT rendering a custom GLB, 4-wall, or depth-mesh room replica
-    const showBoxShell = !hasCustomReplicaShell;
+    // Determine whether to render standard rectangular Studio/Home cutaway or custom N-wall 3D polygon room
+    const useCustomPolyShell =
+      !hasCustomReplicaShell &&
+      Boolean(config.roomPolygon && config.roomPolygon.length >= 4) &&
+      !isDefaultRectangularRoom(W, D, config.roomPolygon);
+    const showBoxShell = !hasCustomReplicaShell && !useCustomPolyShell;
+
     floorMesh.visible = showBoxShell;
-    apronMesh.visible = showBoxShell;
+    apronMesh.visible = !hasCustomReplicaShell;
     backWall.visible = showBoxShell;
     leftWall.visible = showBoxShell;
     backBaseboard.visible = showBoxShell;
     leftBaseboard.visible = showBoxShell;
+    customPolyGroup.visible = useCustomPolyShell;
 
     // Floor scale & material/plank/tile tiling (respects scanned replica material & color!)
     floorMesh.scale.set(W, D, 1);
@@ -1166,13 +1313,24 @@ export function createEnvironmentRig(
       floorMat.bumpScale = 0.0045;
       floorMat.color.setHex(0xffffff);
       floorMat.roughness =
-        config.lighting === 'mood-neon' || config.lighting === 'cyber-pulse' ? 0.34 : 0.46;
+        config.lighting === 'mood-neon' || config.lighting === 'cyber-pulse' ? 0.34 : 0.45;
       floorMat.metalness = 0.04;
       leftWallMat.color.copy(wallMat.color);
       activeWood.repeat.set(Math.max(2, W * 0.95), Math.max(2, D * 0.95));
       textures.woodBump.repeat.set(Math.max(2, W * 0.95), Math.max(2, D * 0.95));
     }
     floorMat.needsUpdate = true;
+
+    if (useCustomPolyShell && config.roomPolygon) {
+      polyWallMat.color.copy(wallMat.color);
+      polyCeilingMat.color.copy(ceilingSoffitMat.color);
+      polyFloorMat.map =
+        config.environment === 'home' ? textures.homeWoodAlbedo : textures.studioWoodAlbedo;
+      polyFloorMat.roughness = floorMat.roughness;
+      polyFloorMat.needsUpdate = true;
+      polyOutlineMat.color.setHex(config.lighting === 'studio-daylight' ? 0x6d28d9 : 0xc4b5fd);
+      rebuildCustomPolyRoom(config.roomPolygon, H);
+    }
 
     // Compute safe vaulted ceiling slope from global room ceilingType (Flat vs Tilted/Vaulted)
     const isVaulted = config.ceilingType === 'vaulted';
@@ -1272,8 +1430,8 @@ export function createEnvironmentRig(
     trackRigGroup.visible = showBoxShell && !isReplica;
 
     // Studio feature wall (fluted acoustic wood slats on left wall + mirror + neon tubes)
-    studioFeatureGroup.visible = config.environment === 'studio';
-    if (config.environment === 'studio') {
+    studioFeatureGroup.visible = showBoxShell && config.environment === 'studio';
+    if (showBoxShell && config.environment === 'studio') {
       const slatSpanZ = Math.max(0.85, Math.min(2.4, D - 0.55));
       const slatHeight = Math.max(1.35, Math.min(H, leftEaveH) - 0.24);
       for (let i = 0; i < slatCount; i++) {
@@ -1296,15 +1454,10 @@ export function createEnvironmentRig(
       floorNeonStrip.position.set(0, 0.014, -D / 2 + 0.028);
     }
 
-    // Home loft feature wall
-    homeFeatureGroup.visible = config.environment === 'home';
-    const homeScaleX = Math.max(0.55, Math.min(1.0, (W - 0.35) / 1.75));
-    homeFeatureGroup.scale.set(homeScaleX, 1, 1);
-    homeFeatureGroup.position.set(0, 0, -D / 2 + 0.22);
-
-    // Official X-POLE Studio Branding (Floor Decal + Architectural Wall Signage)
-    const allowBranding = showBoxShell && !isReplica;
     const isDarkWall = config.lighting !== 'studio-daylight';
+
+    // Official X-POLE Studio Branding (Floor Decal + Architectural Wall Signage — Studio backdrop only)
+    const allowBranding = showBoxShell && config.environment === 'studio';
     if (lastWallIsDark !== isDarkWall || !brandReady) {
       applyBrandLightingStyle(isDarkWall);
     }
@@ -1319,42 +1472,25 @@ export function createEnvironmentRig(
       floorBrandMesh.position.set(0, 0.006, Math.min(D * 0.34, Math.max(1.0, D / 2 - 0.62)));
     }
 
-    // 2. Architectural back-wall branding (centered header above studio mirror, or right bay in Home Loft)
+    // 2. Architectural back-wall branding (centered header above studio mirror)
     if (allowBranding) {
-      if (config.environment === 'studio') {
-        const mirrorScaleX = Math.max(0.38, Math.min(1.0, (W - 0.34) / 2.74));
-        const mirrorMaxH = Math.max(1.25, Math.min(H, H - 1.24 * mirrorScaleX * tanV) - 0.62);
-        const mirrorScaleY = Math.max(0.55, Math.min(0.88, mirrorMaxH / 2.24));
-        const mirrorTopY = 0.12 + 2.24 * mirrorScaleY;
-        const headerCeilingY = H - 0.52 * Math.abs(tanV) - 0.05;
-        const headerBandH = headerCeilingY - mirrorTopY;
+      const mirrorScaleX = Math.max(0.38, Math.min(1.0, (W - 0.34) / 2.74));
+      const mirrorMaxH = Math.max(1.25, Math.min(H, H - 1.24 * mirrorScaleX * tanV) - 0.62);
+      const mirrorScaleY = Math.max(0.55, Math.min(0.88, mirrorMaxH / 2.24));
+      const mirrorTopY = 0.12 + 2.24 * mirrorScaleY;
+      const headerCeilingY = H - 0.52 * Math.abs(tanV) - 0.05;
+      const headerBandH = headerCeilingY - mirrorTopY;
 
-        if (headerBandH >= 0.26) {
-          const wallLogoH = Math.max(0.2, Math.min(0.36, headerBandH * 0.64));
-          const wallLogoW = Math.min(W * 0.56, wallLogoH * LOGO_ASPECT);
-          const fittedH = wallLogoW / LOGO_ASPECT;
-          const wallLogoY = mirrorTopY + headerBandH * 0.5;
-          shouldShowWallBrand = true;
-          wallBrandMesh.scale.set(wallLogoW, fittedH, 1);
-          wallBrandMesh.position.set(0, wallLogoY, -D / 2 + 0.012);
-        } else {
-          shouldShowWallBrand = false;
-        }
+      if (headerBandH >= 0.26) {
+        const wallLogoH = Math.max(0.2, Math.min(0.36, headerBandH * 0.64));
+        const wallLogoW = Math.min(W * 0.56, wallLogoH * LOGO_ASPECT);
+        const fittedH = wallLogoW / LOGO_ASPECT;
+        const wallLogoY = mirrorTopY + headerBandH * 0.5;
+        shouldShowWallBrand = true;
+        wallBrandMesh.scale.set(wallLogoW, fittedH, 1);
+        wallBrandMesh.position.set(0, wallLogoY, -D / 2 + 0.012);
       } else {
-        const rightEdge = 0.82 * homeScaleX;
-        const rightBayWidth = W / 2 - rightEdge;
-        if (rightBayWidth >= 0.58) {
-          const wallLogoW = Math.max(0.48, Math.min(1.02, rightBayWidth * 0.78));
-          const wallLogoH = wallLogoW / LOGO_ASPECT;
-          const wallLogoX = rightEdge + rightBayWidth * 0.5;
-          const localCeilAtX = H + wallLogoX * tanV;
-          const wallLogoY = Math.min(localCeilAtX - 0.3 - wallLogoH / 2, Math.max(1.48, H * 0.6));
-          shouldShowWallBrand = true;
-          wallBrandMesh.scale.set(wallLogoW, wallLogoH, 1);
-          wallBrandMesh.position.set(wallLogoX, wallLogoY, -D / 2 + 0.012);
-        } else {
-          shouldShowWallBrand = false;
-        }
+        shouldShowWallBrand = false;
       }
       wallBrandMesh.visible = brandReady && shouldShowWallBrand;
     } else {
@@ -1421,16 +1557,20 @@ export function createEnvironmentRig(
       sh.position.set(m.x, 0.004, m.z);
       sh.scale.set(0.72, 0.72, 1);
 
-      cr.visible = config.showClearanceRing;
+      const isViolated = Boolean(m.hasClearanceViolation) || clearance.status === 'restricted';
+      cr.visible = config.showClearanceRing || isViolated;
+      cr.material = isViolated ? clearanceRingAlertMat : clearanceRingMat;
       cr.position.set(m.x, 0.018, m.z);
-      const rad = config.enforceMinClearance ? Math.max(0.45, config.clearanceRadiusM || 1.25) : 0.45;
+      const rad = Math.max(1.83, config.clearanceRadiusM || 1.83);
       cr.scale.set(rad * 2, rad * 2, 1);
 
       if (m.isSelected && (markers.length > 1 || dragBoundaryState?.active)) {
         selectionRingMesh.visible = true;
         selectionRingMesh.position.set(m.x, 0.012, m.z);
         selectionRingMesh.scale.set(1.0, 1.0, 1);
-        selectionRingMat.color.setHex(dragBoundaryState?.hitWall ? 0xf59e0b : accentHex);
+        selectionRingMat.color.setHex(
+          isViolated ? 0xef4444 : dragBoundaryState?.hitWall ? 0xf59e0b : accentHex
+        );
       }
     }
 
@@ -1533,6 +1673,7 @@ export function createEnvironmentRig(
     group,
     update,
     dispose: () => {
+      clearCustomPolyGroup();
       roomReplicaRig.dispose();
       group.traverse((obj) => {
         if (
@@ -1558,6 +1699,11 @@ export function createEnvironmentRig(
       spotLensMat.dispose();
       contactShadowMat.dispose();
       clearanceRingMat.dispose();
+      clearanceRingAlertMat.dispose();
+      polyWallMat.dispose();
+      polyCeilingMat.dispose();
+      polyFloorMat.dispose();
+      polyOutlineMat.dispose();
       selectionRingMat.dispose();
       boundaryLineMat.dispose();
       apronMat.dispose();
@@ -1578,6 +1724,7 @@ export function createEnvironmentRig(
       scene.remove(
         hemiLight,
         keyLight,
+        fillLight,
         proSpotLight,
         proSpotLight.target,
         rimLight,

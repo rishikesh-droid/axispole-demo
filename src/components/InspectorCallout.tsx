@@ -1,4 +1,5 @@
 import {
+  AlertTriangle,
   Box,
   Camera,
   Compass,
@@ -11,7 +12,6 @@ import {
   RotateCw,
   Ruler,
   ShieldCheck,
-  ShieldOff,
   Sparkles,
   StepBack,
   StepForward,
@@ -26,12 +26,14 @@ import type {
   PoleFinishId,
   PoleInstance,
   PoleRigConfig,
+  ReplicaRenderMode,
   RoomReplicaScene,
   RoomWallViewMode,
   ViewportMode,
 } from '../types/pole';
 import {
   ASSEMBLY_STEPS,
+  evaluateRoomPoleClearance,
   getWallClearanceMarginM,
   HARDWARE_PARTS,
   isDarkLighting,
@@ -66,11 +68,12 @@ interface InspectorCalloutProps {
   onStartPlayback: (mode: 'idle' | 'assemble' | 'dismantle') => void;
   selectedPart: HardwarePartId | null;
   onClearSelectedPart: () => void;
-  onToggleMinClearance: () => void;
   arCameraActive: boolean;
   roomReplica: RoomReplicaScene | null;
   showInferredObjects: boolean;
   onToggleInferredObjects: () => void;
+  replicaRenderMode: ReplicaRenderMode;
+  onChangeReplicaRenderMode: (mode: ReplicaRenderMode) => void;
   replicaWallViewMode: RoomWallViewMode;
   onChangeReplicaWallViewMode: (mode: RoomWallViewMode) => void;
   onOpenRoomCapture: () => void;
@@ -104,11 +107,12 @@ export function InspectorCallout({
   onStartPlayback,
   selectedPart,
   onClearSelectedPart,
-  onToggleMinClearance,
   arCameraActive,
   roomReplica,
   showInferredObjects,
   onToggleInferredObjects,
+  replicaRenderMode,
+  onChangeReplicaRenderMode,
   replicaWallViewMode,
   onChangeReplicaWallViewMode,
   onOpenRoomCapture,
@@ -191,6 +195,15 @@ export function InspectorCallout({
     onFocusCamera(ASSEMBLY_STEPS[clamped].cameraFocus);
   };
 
+  const clearanceEval = evaluateRoomPoleClearance(
+    poles,
+    config.roomWidthM,
+    config.roomDepthM,
+    config.clearanceRadiusM,
+    config.environment === 'replica' ? undefined : config.roomPolygon,
+    config.environment === 'replica' && roomReplica ? roomReplica.objects : []
+  );
+
   const activeStripKey = partSpec
     ? 'part'
     : installDemoActive
@@ -203,13 +216,36 @@ export function InspectorCallout({
             ? 'replica'
             : null;
 
-  if (!activeStripKey) return null;
+  const showClearanceNotice =
+    clearanceEval.hasViolation && !moveMode && !installDemoActive;
+
+  if (!activeStripKey && !showClearanceNotice) return null;
 
   return (
     <div
-      key={activeStripKey}
-      className="pointer-events-auto max-w-full animate-dock-panel"
+      key={activeStripKey ?? 'clearance'}
+      className="pointer-events-auto max-w-full flex flex-col items-center gap-1.5 animate-dock-panel"
     >
+      {showClearanceNotice && (
+        <div
+          role="status"
+          data-testid="clearance-warning-banner"
+          className={`rounded-xl border px-3 py-1 backdrop-blur-xl text-[11px] font-medium inline-flex items-center gap-1.5 max-w-[min(640px,100%)] shadow-md ${
+            isDark
+              ? 'bg-rose-950/82 border-rose-500/55 text-rose-100'
+              : 'bg-rose-50/95 border-rose-400/75 text-rose-900'
+          }`}
+        >
+          <AlertTriangle
+            className="w-3.5 h-3.5 shrink-0 text-rose-500"
+            aria-hidden="true"
+          />
+          <span className="truncate sm:whitespace-normal">
+            {clearanceEval.message ??
+              `Insufficient clearance — minimum ${Math.round(clearanceEval.requiredRadiusM * 3.28084)} ft radius required.`}
+          </span>
+        </div>
+      )}
           {partSpec ? (
             <div
               className={`rounded-2xl border px-3.5 py-1.5 backdrop-blur-2xl backdrop-saturate-150 max-w-[min(760px,100%)] ${surfaceClass}`}
@@ -452,35 +488,31 @@ export function InspectorCallout({
                 <span className={`hidden sm:inline h-3.5 w-px ${dividerBg}`} aria-hidden="true" />
                 <span
                   className={`hidden sm:inline text-[11px] ${
-                    lastClamp?.hitWallBoundary || lastClamp?.hitPoleBoundary
-                      ? 'text-amber-400 font-medium'
-                      : mutedClass
+                    clearanceEval.hasViolation
+                      ? 'text-rose-400 font-semibold'
+                      : lastClamp?.hitWallBoundary || lastClamp?.hitPoleBoundary
+                        ? 'text-amber-400 font-medium'
+                        : mutedClass
                   }`}
                 >
-                  {lastClamp?.hitPoleBoundary
-                    ? 'Min pole spacing limit'
-                    : lastClamp?.hitWallBoundary
-                      ? `Min ${getWallClearanceMarginM(config.mount, config.enforceMinClearance, config.clearanceRadiusM).toFixed(2)}m wall limit`
-                      : config.enforceMinClearance
-                        ? `${config.clearanceRadiusM.toFixed(2)}m min clearance`
-                        : 'Compact limit'}
+                  {clearanceEval.hasViolation
+                    ? clearanceEval.message
+                    : lastClamp?.hitPoleBoundary
+                      ? 'Min pole spacing limit'
+                      : lastClamp?.hitWallBoundary
+                        ? `Min ${getWallClearanceMarginM(config.mount, true, config.clearanceRadiusM).toFixed(2)}m wall limit`
+                        : `${config.clearanceRadiusM.toFixed(2)}m min clearance`}
                 </span>
-                <button
-                  type="button"
-                  onClick={onToggleMinClearance}
+                <span
                   className={`px-2 py-0.5 rounded-lg border text-[10px] font-semibold inline-flex items-center gap-1 shrink-0 ${
-                    config.enforceMinClearance
-                      ? btnIdle
-                      : 'border-amber-400/70 bg-amber-500/20 text-amber-300'
+                    clearanceEval.hasViolation
+                      ? 'border-rose-500/60 bg-rose-500/15 text-rose-400'
+                      : btnIdle
                   }`}
                 >
-                  {config.enforceMinClearance ? (
-                    <ShieldCheck className="w-3 h-3" aria-hidden="true" />
-                  ) : (
-                    <ShieldOff className="w-3 h-3" aria-hidden="true" />
-                  )}
-                  <span>Clearance {config.enforceMinClearance ? 'On' : 'Off'}</span>
-                </button>
+                  <ShieldCheck className="w-3 h-3" aria-hidden="true" />
+                  <span>{Math.round(config.clearanceRadiusM * 3.28084)} ft Min</span>
+                </span>
               </div>
             </div>
           ) : config.environment === 'replica' && roomReplica ? (
@@ -571,7 +603,11 @@ export function InspectorCallout({
                       onClick={onToggleInferredObjects}
                       data-testid="hud-toggle-objects"
                       aria-pressed={showInferredObjects}
-                      title="Show or hide AI-detected 3D room furniture & objects"
+                      title={
+                        roomReplica.fourWallRoom.aiObjectDetectionStatus?.engine === 'local-cv'
+                          ? 'Show or hide 3D furniture detected by Local Architectural CV'
+                          : 'Show or hide AI-detected 3D room furniture & objects'
+                      }
                       className={`px-2 py-0.5 rounded-md border text-[10px] font-semibold inline-flex items-center gap-1 whitespace-nowrap shrink-0 ${
                         showInferredObjects ? btnActive : btnIdle
                       }`}
@@ -595,6 +631,18 @@ export function InspectorCallout({
                     >
                       AI Scan: Clear Room
                     </span>
+                  ) : roomReplica.fourWallRoom.aiObjectDetectionStatus?.engine === 'local-cv' ? (
+                    <span
+                      className={`px-1.5 py-0.5 rounded-md border text-[9.5px] font-medium whitespace-nowrap ${
+                        isDark
+                          ? 'border-slate-500/40 bg-slate-500/15 text-slate-200'
+                          : 'border-stone-300 bg-stone-100 text-stone-700'
+                      }`}
+                      title="Local Architectural CV scanned all walls and found open floor space"
+                      data-testid="hud-objects-status"
+                    >
+                      CV Scan: Clear Room
+                    </span>
                   ) : roomReplica.fourWallRoom.aiObjectDetectionStatus?.error ? (
                     <span
                       className={`px-1.5 py-0.5 rounded-md border text-[9.5px] font-medium whitespace-nowrap max-w-[200px] truncate ${
@@ -611,9 +659,45 @@ export function InspectorCallout({
 
                   <span className={`hidden sm:inline h-3 w-px shrink-0 ${dividerBg}`} aria-hidden="true" />
 
+                  {/* Room Visual Style Switcher: CAD Ink (PhotoCAD) | Photo | Blueprint */}
+                  <div
+                    className={`inline-flex items-center gap-0.5 rounded-lg border p-0.5 ${
+                      isDark ? 'border-white/15' : 'border-stone-300/80'
+                    }`}
+                    role="group"
+                    aria-label="3D room visual style"
+                    data-testid="replica-style-switcher"
+                  >
+                    {(
+                      [
+                        { id: 'wireframe', label: 'CAD Ink', title: 'Crisp black-on-white PhotoCAD architectural drawing' },
+                        { id: 'textured', label: 'Photo', title: 'Full-color photo-mapped 3D room' },
+                        { id: 'blueprint', label: 'Blueprint', title: 'Architectural cyan blueprint schematic' },
+                      ] as const
+                    ).map((styleOpt) => (
+                      <button
+                        key={styleOpt.id}
+                        type="button"
+                        data-testid={`replica-style-${styleOpt.id}`}
+                        onClick={() => onChangeReplicaRenderMode(styleOpt.id)}
+                        aria-pressed={replicaRenderMode === styleOpt.id}
+                        title={styleOpt.title}
+                        className={`px-2 py-0.5 rounded-md text-[10px] font-semibold whitespace-nowrap transition-colors ${
+                          replicaRenderMode === styleOpt.id ? btnActive : btnIdle
+                        }`}
+                      >
+                        {styleOpt.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <span className={`hidden sm:inline h-3 w-px shrink-0 ${dividerBg}`} aria-hidden="true" />
+
                   {/* Room Wall Cutaway View Modes: Full Room | From Front | Front + Left | Front + Right */}
                   <div
-                    className="inline-flex items-center gap-0.5 rounded-lg border border-white/15 p-0.5"
+                    className={`inline-flex items-center gap-0.5 rounded-lg border p-0.5 ${
+                      isDark ? 'border-white/15' : 'border-stone-300/80'
+                    }`}
                     role="group"
                     aria-label="Room wall visibility view mode"
                     data-testid="four-wall-view-switcher"

@@ -42,20 +42,29 @@ import type {
   PoleInstance,
   PoleRigConfig,
   PriceTierId,
+  RoomShapePresetId,
 } from '../types/pole';
 import {
   DIAMETER_OPTIONS,
   getCushionHeightCm,
-  getMinRoomSizeM,
   isDarkLighting,
   LIGHTING_PRESETS,
   MAX_CEILING_HEIGHT_CM,
   MAX_POLE_HEIGHT_CM,
+  MAX_POLES_IN_STUDIO,
   MAX_ROOM_SIZE_M,
   MIN_CEILING_HEIGHT_CM,
   MIN_POLE_HEIGHT_CM,
+  MIN_ROOM_SIZE_M,
   POLE_FINISHES,
 } from '../utils/poleConfig';
+import {
+  computeMaxPolesForRoom,
+  computePolygonAreaSqM,
+  MAX_CUSTOM_WALLS,
+  MIN_CUSTOM_WALLS,
+  ROOM_SHAPE_PRESETS,
+} from '../utils/roomPolygon';
 import { getPoleMaterialAvatars } from '../utils/materialThumbnails';
 import {
   cmToFeetAndInches,
@@ -106,6 +115,7 @@ interface BottomControlDockProps {
   cameraMotion: CameraMotionMode;
   onChangeCameraMotion: (mode: CameraMotionMode) => void;
   onFocusCamera: (preset: CameraFocusId) => void;
+  onChangeRoomShape: (preset: RoomShapePresetId, wallCount: number) => void;
   contextualStrip?: ReactNode;
 }
 
@@ -116,12 +126,10 @@ const CLEARANCE_OPTIONS: {
   id: string;
   label: string;
   radiusM: number;
-  enforce: boolean;
 }[] = [
-  { id: '6ft', label: '6 ft (1.83 m)', radiusM: 1.83, enforce: true },
-  { id: '7ft', label: '7 ft (2.13 m)', radiusM: 2.13, enforce: true },
-  { id: '8ft', label: '8 ft (2.44 m)', radiusM: 2.44, enforce: true },
-  { id: 'off', label: 'Dev Test · No Clearance', radiusM: 0.2, enforce: false },
+  { id: '6ft', label: '6 ft (1.83 m) · X-POLE Min', radiusM: 1.83 },
+  { id: '7ft', label: '7 ft (2.13 m)', radiusM: 2.13 },
+  { id: '8ft', label: '8 ft (2.44 m)', radiusM: 2.44 },
 ];
 
 function LightingIcon({ preset }: { preset: LightingPreset }) {
@@ -168,6 +176,7 @@ export function BottomControlDock({
   cameraMotion,
   onChangeCameraMotion,
   onFocusCamera,
+  onChangeRoomShape,
   contextualStrip,
 }: BottomControlDockProps) {
   const materialAvatars = useMemo(() => getPoleMaterialAvatars(), []);
@@ -184,6 +193,24 @@ export function BottomControlDock({
     [activePole.heightCm, activePole.finish]
   );
 
+  const roomCapacity = useMemo(
+    () =>
+      computeMaxPolesForRoom(
+        config.roomWidthM,
+        config.roomDepthM,
+        config.clearanceRadiusM,
+        config.environment === 'replica' ? undefined : config.roomPolygon,
+        MAX_POLES_IN_STUDIO
+      ),
+    [
+      config.roomWidthM,
+      config.roomDepthM,
+      config.clearanceRadiusM,
+      config.environment,
+      config.roomPolygon,
+    ]
+  );
+
   if (arCameraActive) return null;
 
   const isDark = isDarkLighting(config.lighting);
@@ -191,8 +218,7 @@ export function BottomControlDock({
   const isSunset = config.lighting === 'sunset-flow';
   const isPulse = config.lighting === 'cyber-pulse';
 
-  const minRoomSizeM =
-    config.environment === 'replica' ? 1.5 : getMinRoomSizeM(config.enforceMinClearance);
+  const minRoomSizeM = config.environment === 'replica' ? 1.5 : MIN_ROOM_SIZE_M;
   const activePoleIndex = Math.max(
     0,
     poles.findIndex((p) => p.id === activePole.id)
@@ -211,16 +237,20 @@ export function BottomControlDock({
 
   const roomWidthFt = Number((config.roomWidthM * 3.28084).toFixed(1));
   const roomLengthFt = Number((config.roomDepthM * 3.28084).toFixed(1));
-  const floorAreaSqM = config.roomWidthM * config.roomDepthM;
+  const floorAreaSqM =
+    config.environment !== 'replica' &&
+    config.roomPolygon &&
+    config.roomPolygon.length >= 4
+      ? computePolygonAreaSqM(config.roomPolygon)
+      : config.roomWidthM * config.roomDepthM;
   const floorAreaSqFt = Math.round(floorAreaSqM * 10.7639);
   const ceilingImperial = cmToFeetAndInches(config.ceilingHeightCm);
   const ceilingMm = Math.round(config.ceilingHeightCm * 10);
 
   const isMyRoomReadOnly = config.environment === 'replica' && hasRoomReplica;
 
-  const selectedClearanceId = !config.enforceMinClearance
-    ? 'off'
-    : config.clearanceRadiusM >= 2.3
+  const selectedClearanceId =
+    config.clearanceRadiusM >= 2.3
       ? '8ft'
       : config.clearanceRadiusM >= 1.98
         ? '7ft'
@@ -686,6 +716,15 @@ export function BottomControlDock({
                             />
                           </div>
                         </div>
+                        <div className={`flex items-center justify-between text-[10px] font-mono tabular-nums ${mutedText}`}>
+                          <span>
+                            Max {MAX_ROOM_SIZE_M.toFixed(0)}m ({Math.round(MAX_ROOM_SIZE_M * 3.28084)} ft)
+                          </span>
+                          <span data-testid="room-pole-capacity-label">
+                            Fits up to {roomCapacity.maxPoles} {roomCapacity.maxPoles === 1 ? 'pole' : 'poles'} @{' '}
+                            {Math.round(config.clearanceRadiusM * 3.28084)} ft
+                          </span>
+                        </div>
                       </div>
 
                       {/* Col 2: Ceiling Height */}
@@ -862,7 +901,7 @@ export function BottomControlDock({
                             const chosen = CLEARANCE_OPTIONS.find((o) => o.id === e.target.value);
                             if (!chosen) return;
                             onChangeConfig({
-                              enforceMinClearance: chosen.enforce,
+                              enforceMinClearance: true,
                               clearanceRadiusM: chosen.radiusM,
                             });
                           }}
@@ -1593,15 +1632,80 @@ export function BottomControlDock({
                     </div>
                   )}
 
-                  {/* ==================== TAB 4: SCENE, CAMERA & LIGHTING ==================== */}
+                  {/* ==================== TAB 4: SCENE, ROOM SHAPE & LIGHTING ==================== */}
                   {activeTab === 'scene' && (
                     <div
                       key="tab-scene"
                       data-testid="step-scene-panel"
-                      className="grid grid-cols-1 md:grid-cols-2 gap-3.5 md:gap-4 animate-dock-panel"
+                      className="grid grid-cols-1 md:grid-cols-3 gap-3.5 md:gap-4 animate-dock-panel"
                     >
-                      {/* Col 1: Stage & Camera Modes */}
+                      {/* Col 1: Room Shape & Walls (4–10 Walls) */}
                       <div className="space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className={labelText}>Room Shape</span>
+                          <div className="inline-flex items-center gap-1.5">
+                            <label
+                              htmlFor="scene-wall-count-input"
+                              className={`text-[10px] font-medium ${mutedText}`}
+                            >
+                              Walls
+                            </label>
+                            <input
+                              id="scene-wall-count-input"
+                              data-testid="scene-wall-count-input"
+                              type="number"
+                              min={MIN_CUSTOM_WALLS}
+                              max={MAX_CUSTOM_WALLS}
+                              value={config.roomWallCount ?? 4}
+                              onChange={(e) => {
+                                const raw = Math.round(Number(e.target.value));
+                                if (!Number.isFinite(raw)) return;
+                                const clamped = Math.max(
+                                  MIN_CUSTOM_WALLS,
+                                  Math.min(MAX_CUSTOM_WALLS, raw)
+                                );
+                                onChangeRoomShape(
+                                  clamped === 4 ? 'rect-4' : 'custom',
+                                  clamped
+                                );
+                              }}
+                              className={`w-12 rounded-lg border px-1.5 py-0.5 text-center font-mono text-[11px] font-bold tabular-nums outline-none ${inputGlass}`}
+                            />
+                          </div>
+                        </div>
+                        <div
+                          className="flex flex-wrap items-center gap-1.5"
+                          role="group"
+                          aria-label="Room wall shape presets"
+                          data-testid="scene-room-shape-presets"
+                        >
+                          {ROOM_SHAPE_PRESETS.map((preset) => {
+                            const active =
+                              (config.roomShapePreset ?? 'rect-4') === preset.id &&
+                              (config.roomWallCount ?? 4) === preset.walls;
+                            return (
+                              <button
+                                key={preset.id}
+                                type="button"
+                                data-testid={`scene-shape-${preset.id}`}
+                                onClick={() => onChangeRoomShape(preset.id, preset.walls)}
+                                aria-pressed={active}
+                                className={`px-2.5 py-1.5 rounded-xl border text-[11px] font-semibold whitespace-nowrap ${
+                                  active ? glassBtnActive : glassBtnIdle
+                                }`}
+                              >
+                                {preset.shortLabel}
+                              </button>
+                            );
+                          })}
+                        </div>
+                        <p className={`text-[10px] ${mutedText}`}>
+                          Pick 4–10 walls or drag walls &amp; corners in Floor Plan.
+                        </p>
+                      </div>
+
+                      {/* Col 2: Stage & Camera Modes */}
+                      <div className={`space-y-2 md:border-l md:pl-4 ${dividerClass}`}>
                         <span className={labelText}>Camera &amp; Stage Controls</span>
                         <div className="flex flex-wrap items-center gap-1.5">
                           <button
@@ -1609,7 +1713,7 @@ export function BottomControlDock({
                             onClick={onToggleCompareMode}
                             aria-pressed={compareMode}
                             data-testid="compare-mode-toggle"
-                            className={`px-3 py-1.5 rounded-xl border text-[11px] font-semibold inline-flex items-center gap-1.5 ${
+                            className={`px-2.5 py-1.5 rounded-xl border text-[11px] font-semibold inline-flex items-center gap-1.5 ${
                               compareMode ? glassBtnActive : glassBtnIdle
                             }`}
                           >
@@ -1623,7 +1727,7 @@ export function BottomControlDock({
                             aria-pressed={moveMode && !compareMode}
                             disabled={compareMode}
                             data-testid="move-mode-toggle"
-                            className={`px-3 py-1.5 rounded-xl border text-[11px] font-semibold inline-flex items-center gap-1.5 ${
+                            className={`px-2.5 py-1.5 rounded-xl border text-[11px] font-semibold inline-flex items-center gap-1.5 ${
                               compareMode
                                 ? `opacity-35 cursor-not-allowed ${glassBtnIdle}`
                                 : moveMode
@@ -1642,7 +1746,7 @@ export function BottomControlDock({
                               onChangeCameraMotion('manual');
                               onFocusCamera(compareMode ? 'compare-pair' : 'full-rig');
                             }}
-                            className={`px-3 py-1.5 rounded-xl border text-[11px] font-semibold inline-flex items-center gap-1.5 ${glassBtnIdle}`}
+                            className={`px-2.5 py-1.5 rounded-xl border text-[11px] font-semibold inline-flex items-center gap-1.5 ${glassBtnIdle}`}
                           >
                             <span>Full Cam</span>
                           </button>
@@ -1652,7 +1756,7 @@ export function BottomControlDock({
                             data-testid="orbit-camera-button"
                             onClick={() => onChangeCameraMotion(cameraMotion === 'orbit' ? 'manual' : 'orbit')}
                             aria-pressed={cameraMotion === 'orbit'}
-                            className={`px-3 py-1.5 rounded-xl border text-[11px] font-semibold inline-flex items-center gap-1.5 ${
+                            className={`px-2.5 py-1.5 rounded-xl border text-[11px] font-semibold inline-flex items-center gap-1.5 ${
                               cameraMotion === 'orbit' ? glassBtnActive : glassBtnIdle
                             }`}
                           >
@@ -1665,7 +1769,7 @@ export function BottomControlDock({
                             data-testid="crane-camera-button"
                             onClick={() => onChangeCameraMotion(cameraMotion === 'crane' ? 'manual' : 'crane')}
                             aria-pressed={cameraMotion === 'crane'}
-                            className={`px-3 py-1.5 rounded-xl border text-[11px] font-semibold inline-flex items-center gap-1.5 ${
+                            className={`px-2.5 py-1.5 rounded-xl border text-[11px] font-semibold inline-flex items-center gap-1.5 ${
                               cameraMotion === 'crane' ? glassBtnActive : glassBtnIdle
                             }`}
                           >
@@ -1675,7 +1779,7 @@ export function BottomControlDock({
                         </div>
                       </div>
 
-                      {/* Col 2: Studio Lighting Appearance */}
+                      {/* Col 3: Studio Lighting Appearance */}
                       <div className={`space-y-2 md:border-l md:pl-4 ${dividerClass}`}>
                         <span className={labelText}>Studio Lighting Appearance</span>
                         <div
@@ -1693,7 +1797,7 @@ export function BottomControlDock({
                                 onClick={() => onChangeConfig({ lighting: preset.id })}
                                 aria-pressed={active}
                                 title={preset.label}
-                                className={`px-3 py-1.5 rounded-xl border text-[11px] font-semibold inline-flex items-center gap-1.5 ${
+                                className={`px-2.5 py-1.5 rounded-xl border text-[11px] font-semibold inline-flex items-center gap-1.5 ${
                                   active ? glassBtnActive : glassBtnIdle
                                 }`}
                               >

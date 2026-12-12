@@ -28,6 +28,7 @@ import {
   computeFullRoomCamera,
   computeInRoomOrbitPosition,
   computeLocalCeilingHeightCm,
+  evaluateRoomPoleClearance,
   MAX_CEILING_HEIGHT_CM,
   MAX_POLE_HEIGHT_CM,
   MAX_POLES_IN_STUDIO,
@@ -421,7 +422,7 @@ export const PoleViewport3D = forwardRef<PoleViewportHandle, PoleViewport3DProps
       const height = container.clientHeight || window.innerHeight;
 
       const scene = new THREE.Scene();
-      const camera = new THREE.PerspectiveCamera(44, width / height, 0.05, 60);
+      const camera = new THREE.PerspectiveCamera(44, width / height, 0.05, 240);
       const initialCam = computeCameraPreset('full-rig', stateRef.current.config.ceilingHeightCm);
       camera.position.copy(initialCam.pos);
 
@@ -434,7 +435,7 @@ export const PoleViewport3D = forwardRef<PoleViewportHandle, PoleViewport3DProps
       renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
       renderer.outputColorSpace = THREE.SRGBColorSpace;
       renderer.toneMapping = THREE.ACESFilmicToneMapping;
-      renderer.toneMappingExposure = 1.08;
+      renderer.toneMappingExposure = 1.09;
       renderer.shadowMap.enabled = !isSoftwareGl;
       renderer.shadowMap.type = THREE.PCFSoftShadowMap;
       renderer.domElement.style.display = 'block';
@@ -452,7 +453,7 @@ export const PoleViewport3D = forwardRef<PoleViewportHandle, PoleViewport3DProps
       controls.enableDamping = !isSoftwareGl;
       controls.dampingFactor = 0.07;
       controls.minDistance = 0.35;
-      controls.maxDistance = 18;
+      controls.maxDistance = 42;
       controls.maxPolarAngle = Math.PI * 0.495;
       controls.minPolarAngle = 0.08;
       controls.update();
@@ -601,6 +602,22 @@ export const PoleViewport3D = forwardRef<PoleViewportHandle, PoleViewport3DProps
         ensurePolePool(rendered.length);
         const markers: FloorPoleMarker[] = [];
 
+        const obstacles =
+          s.config.environment === 'replica' && s.roomReplica ? s.roomReplica.objects : [];
+        const clearanceEval = evaluateRoomPoleClearance(
+          rendered.map((r) => ({ id: r.id, x: r.x, z: r.z })),
+          s.config.roomWidthM,
+          s.config.roomDepthM,
+          s.config.clearanceRadiusM,
+          s.config.environment === 'replica' ? undefined : s.config.roomPolygon,
+          obstacles
+        );
+        const violatedSet = new Set(clearanceEval.violatedPoleIds);
+
+        // Scale zoom-out distance dynamically for large commercial studios (up to 20m × 20m)
+        const maxRoomSpan = Math.max(s.config.roomWidthM, s.config.roomDepthM);
+        controls.maxDistance = Math.max(24, maxRoomSpan * 3.4);
+
         for (let i = 0; i < polePool.length; i++) {
           const item = rendered[i];
           const handle = polePool[i];
@@ -627,6 +644,7 @@ export const PoleViewport3D = forwardRef<PoleViewportHandle, PoleViewport3DProps
             z: item.z,
             mount: item.rig.mount,
             isSelected: item.isSelected,
+            hasClearanceViolation: violatedSet.has(item.id),
           });
         }
 
@@ -1074,9 +1092,10 @@ export const PoleViewport3D = forwardRef<PoleViewportHandle, PoleViewport3DProps
               s.config.roomDepthM,
               s.config.mount,
               others,
-              s.config.enforceMinClearance,
+              true,
               s.config.clearanceRadiusM,
-              obstacles
+              obstacles,
+              s.config.environment === 'replica' ? undefined : s.config.roomPolygon
             );
 
             dragHitWall = clamped.hitWallBoundary || clamped.hitPoleBoundary;

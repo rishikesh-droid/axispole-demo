@@ -51,8 +51,8 @@ export function ViewportModeBar({
     : 'border-transparent text-stone-700 hover:text-stone-950 hover:bg-white/65';
 
   const is3DStandard = viewportMode === '3d' && !installDemoActive;
-  const isFloorPlan = viewportMode === 'floor-plan';
-  const isInstallDemo = viewportMode === '3d' && installDemoActive;
+  const isFloorPlan = viewportMode === 'floor-plan' && !installDemoActive;
+  const isInstallDemo = installDemoActive;
 
   const tabs = [
     {

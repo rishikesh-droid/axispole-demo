@@ -63,7 +63,20 @@ export type SidebarDensity = 'full' | 'minimal';
 
 export type FloorPlanUnit = 'm' | 'ft';
 
-export type ModalId = 'none' | 'quote' | 'export-ar' | 'wholesale-login';
+export type RoomShapePresetId =
+  | 'rect-4'
+  | 'pentagon-5'
+  | 'l-shape-6'
+  | 'hex-6'
+  | 'octagon-8'
+  | 'custom';
+
+export interface RoomPoint2D {
+  x: number;
+  z: number;
+}
+
+export type ModalId = 'none' | 'quote' | 'export-ar' | 'wholesale-login' | 'install-demo';
 
 export interface PoleContextMenuState {
   screenX: number;
@@ -241,6 +254,9 @@ export interface PoleRigConfig {
   vaultAngleDeg: number;
   priceTier: PriceTierId;
   heightUnit: HeightUnit;
+  roomWallCount?: number;
+  roomShapePreset?: RoomShapePresetId;
+  roomPolygon?: RoomPoint2D[];
 }
 
 export interface AssemblyPartOffsets {
@@ -524,9 +540,9 @@ export interface FourWallRoomData {
   polygonVertices?: { x: number; z: number }[];
   /** Unified ordered wall segments (4..8 walls) including real & sample walls */
   wallSegments?: PolygonWallSegment[];
-  /** Status of AI 3D object detection for this captured room */
+  /** Status of AI / CV 3D object detection for this captured room */
   aiObjectDetectionStatus?: {
-    engine: 'gemini-vision' | 'none';
+    engine: 'gemini-vision' | 'local-cv' | 'none';
     detectedCount: number;
     error?: string;
   };

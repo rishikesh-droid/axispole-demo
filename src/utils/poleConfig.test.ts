@@ -17,6 +17,7 @@ import {
   DEFAULT_CONFIG,
   DEV_MIN_ROOM_SIZE_M,
   DEV_MIN_WALL_CLEARANCE_M,
+  evaluateRoomPoleClearance,
   exportBOMToCSV,
   findAvailablePoleSlot,
   formatHeightMetricAndImperial,
@@ -31,6 +32,7 @@ import {
   LIGHTING_PRESETS,
   MAX_CEILING_HEIGHT_CM,
   MAX_POLE_HEIGHT_CM,
+  MAX_ROOM_SIZE_M,
   MIN_POLE_HEIGHT_CM,
   MIN_ROOM_SIZE_M,
   MIN_WALL_CLEARANCE_M,
@@ -417,5 +419,34 @@ test('space-aware pole placement fits multiple poles in large rooms while strict
     false,
     '2.5m from center in 8.0m room leaves only 1.5m wall clearance (< 1.83m)'
   );
+});
+
+test('evaluateRoomPoleClearance flags insufficient clearance for red-ring display and supports 20m studios', () => {
+  assert.equal(DEFAULT_CONFIG.environment, 'studio');
+  assert.equal(MAX_ROOM_SIZE_M, 20.0);
+
+  const ok = evaluateRoomPoleClearance([{ id: 'p1', x: 0, z: 0 }], 5.4, 5.2, 1.83);
+  assert.equal(ok.hasViolation, false);
+  assert.equal(ok.violatedPoleIds.length, 0);
+  assert.equal(ok.message, null);
+
+  // Room smaller than 3.66m (12 ft) flags violation while keeping pole visible
+  const compact = evaluateRoomPoleClearance([{ id: 'p1', x: 0, z: 0 }], 3.0, 3.0, 1.83);
+  assert.equal(compact.hasViolation, true);
+  assert.deepEqual(compact.violatedPoleIds, ['p1']);
+  assert.ok(compact.message && compact.message.includes('6 ft'));
+
+  // Two poles closer than 1.83m trigger pole spacing violation
+  const closePoles = evaluateRoomPoleClearance(
+    [
+      { id: 'p1', x: 0, z: 0 },
+      { id: 'p2', x: 1.2, z: 0 },
+    ],
+    8.0,
+    8.0,
+    1.83
+  );
+  assert.equal(closePoles.hasViolation, true);
+  assert.deepEqual(closePoles.violatedPoleIds, ['p1', 'p2']);
 });
 

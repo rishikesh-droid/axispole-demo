@@ -322,7 +322,7 @@ export function createProceduralTextures(maxAnisotropy: number): ProceduralTextu
     maxAnisotropy
   );
   const homeWoodAlbedo = createWoodPlankTexture(
-    ['#98714a', '#8e6741', '#a07952', '#86603b'],
+    ['#c4a27d', '#bb9771', '#cca983', '#b38f69'],
     808,
     maxAnisotropy
   );

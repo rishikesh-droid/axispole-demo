@@ -16,6 +16,7 @@ import type {
 import { getVisibleWallSlots, WALL_SLOT_ORDER } from '../utils/fourWallReconstructor';
 import { isWallSegmentVisibleInViewMode } from '../utils/multiWallGeometry';
 import { getCachedGlbRoomGroup } from '../utils/glbRoomImport';
+import type { ProceduralTextureSet } from './proceduralTextures';
 
 export interface RoomReplicaRigHandle {
   group: THREE.Group;
@@ -1636,12 +1637,69 @@ function applyAsyncRoomTexture(
   }
 }
 
+/**
+ * Converts a full-color procedural 3D furniture group into crisp PhotoCAD / SketchUp
+ * architectural drafting style (pure matte white clay + jet-black EdgesGeometry ink
+ * outlines in CAD Ink mode, or deep navy clay + luminous cyan outlines in Blueprint mode).
+ */
+function applyCadSketchStyling(root: THREE.Object3D, renderMode: ReplicaRenderMode): void {
+  if (renderMode === 'textured') return;
+  const isBp = renderMode === 'blueprint';
+
+  const meshes: THREE.Mesh[] = [];
+  root.traverse((node) => {
+    if (node instanceof THREE.Mesh && node.geometry) {
+      meshes.push(node);
+    }
+  });
+
+  for (const mesh of meshes) {
+    const oldMat = mesh.material;
+    if (Array.isArray(oldMat)) {
+      oldMat.forEach((m) => {
+        if ('map' in m && m.map) (m.map as THREE.Texture).dispose();
+        m.dispose();
+      });
+    } else if (oldMat) {
+      if ('map' in oldMat && oldMat.map) (oldMat.map as THREE.Texture).dispose();
+      oldMat.dispose();
+    }
+
+    mesh.material = new THREE.MeshStandardMaterial({
+      color: isBp ? 0x0f1d38 : 0xfdfefe,
+      roughness: 0.92,
+      metalness: 0.0,
+      polygonOffset: true,
+      polygonOffsetFactor: 1,
+      polygonOffsetUnits: 1,
+    });
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+
+    const isOrganicCurved =
+      mesh.geometry.type === 'SphereGeometry' ||
+      mesh.geometry.type === 'IcosahedronGeometry' ||
+      mesh.geometry.type === 'DodecahedronGeometry';
+    const edgeGeo = new THREE.EdgesGeometry(mesh.geometry, isOrganicCurved ? 44 : 26);
+    const edgeMat = new THREE.LineBasicMaterial({
+      color: isBp ? 0x7dd3fc : 0x111827,
+      transparent: true,
+      opacity: isOrganicCurved ? (isBp ? 0.42 : 0.36) : isBp ? 0.86 : 0.84,
+    });
+    const outline = new THREE.LineSegments(edgeGeo, edgeMat);
+    outline.name = `${mesh.name || 'Obj'}_CadOutline`;
+    outline.renderOrder = 4;
+    mesh.add(outline);
+  }
+}
+
 function buildFourWallWireframeRoomGroup(
   sceneData: RoomReplicaScene,
   fourWallRoom: FourWallRoomData,
   renderMode: ReplicaRenderMode,
   maxAnisotropy: number,
-  onTextureReady?: () => void
+  onTextureReady?: () => void,
+  textures?: ProceduralTextureSet
 ): THREE.Group {
   const root = new THREE.Group();
   root.name = 'Replica_FourWallCADRoom';
@@ -1654,8 +1712,8 @@ function buildFourWallWireframeRoomGroup(
   const isBp = renderMode === 'blueprint';
   const isTextured = renderMode === 'textured';
 
-  const lineColor = isBp ? 0x38bdf8 : 0x1e293b;
-  const strongLineColor = isBp ? 0x7dd3fc : 0x0f172a;
+  const lineColor = isBp ? 0x38bdf8 : 0x111827;
+  const strongLineColor = isBp ? 0x7dd3fc : 0x111827;
 
   const polygonVertices =
     fourWallRoom.polygonVertices && fourWallRoom.polygonVertices.length >= 4
@@ -1691,25 +1749,71 @@ function buildFourWallWireframeRoomGroup(
     new THREE.Color(isPolygonRoom ? '#cfd5df' : '#dfe2e7'),
     isPolygonRoom ? 0.35 : 0.28
   );
-  const baseMat = isTextured
-    ? new THREE.MeshStandardMaterial({
-        color: floorTint,
-        roughness: 0.86,
-        metalness: 0.02,
-        polygonOffset: true,
-        polygonOffsetFactor: 3,
-        polygonOffsetUnits: 3,
-      })
-    : new THREE.MeshBasicMaterial({
-        color: isBp ? 0x091020 : 0xfbfcfd,
-        polygonOffset: true,
-        polygonOffsetFactor: 3,
-        polygonOffsetUnits: 3,
-      });
+  let baseMat: THREE.Material;
+  if (isTextured && textures) {
+    const isTileFloor = sceneData.floorMaterial === 'tile';
+    const isDarkWood = sceneData.floorMaterial === 'wood-dark';
+    const floorTex = isTileFloor
+      ? textures.tileAlbedo
+      : isDarkWood
+        ? textures.homeWoodAlbedo
+        : textures.studioWoodAlbedo;
+    const floorBump = isTileFloor ? textures.tileBump : textures.woodBump;
+    floorTex.repeat.set(
+      isTileFloor ? Math.max(1.5, W / 1.2) : Math.max(2, W * 0.9),
+      isTileFloor ? Math.max(1.5, D / 1.2) : Math.max(2, D * 0.9)
+    );
+    floorBump.repeat.copy(floorTex.repeat);
+    const stdFloorMat = new THREE.MeshStandardMaterial({
+      color: isTileFloor
+        ? floorTint
+        : new THREE.Color(sceneData.floorColor || '#b79774').lerp(new THREE.Color(0xffffff), 0.55),
+      map: floorTex,
+      bumpMap: floorBump,
+      bumpScale: isTileFloor ? 0.003 : 0.0045,
+      roughness: isTileFloor ? 0.28 : 0.46,
+      metalness: 0.04,
+      polygonOffset: true,
+      polygonOffsetFactor: 3,
+      polygonOffsetUnits: 3,
+    });
+    stdFloorMat.userData.sharedTexture = true;
+    baseMat = stdFloorMat;
+  } else if (isTextured) {
+    baseMat = new THREE.MeshStandardMaterial({
+      color: floorTint,
+      roughness: 0.86,
+      metalness: 0.02,
+      polygonOffset: true,
+      polygonOffsetFactor: 3,
+      polygonOffsetUnits: 3,
+    });
+  } else {
+    baseMat = new THREE.MeshBasicMaterial({
+      color: isBp ? 0x081124 : 0xffffff,
+      polygonOffset: true,
+      polygonOffsetFactor: 3,
+      polygonOffsetUnits: 3,
+    });
+  }
   const basePlane = new THREE.Mesh(baseGeo, baseMat);
   basePlane.position.set(0, 0, 0);
-  basePlane.receiveShadow = true;
+  basePlane.receiveShadow = isTextured;
   floorGroup.add(basePlane);
+
+  // Subtle contact-shadow receiver on pure white CAD paper / blueprint floor so poles & 3D objects stay grounded
+  if (!isTextured) {
+    const cadShadowGeo = baseGeo.clone();
+    const cadShadowMat = new THREE.ShadowMaterial({
+      opacity: isBp ? 0.22 : 0.09,
+      depthWrite: false,
+    });
+    const cadShadowMesh = new THREE.Mesh(cadShadowGeo, cadShadowMat);
+    cadShadowMesh.position.set(0, 0.001, 0);
+    cadShadowMesh.receiveShadow = true;
+    cadShadowMesh.renderOrder = 2;
+    floorGroup.add(cadShadowMesh);
+  }
 
   // Subtle architectural tile grid (supports both rectangular and N-sided convex polygon rooms)
   if (!isPolygonRoom) {
@@ -1728,7 +1832,7 @@ function buildFourWallWireframeRoomGroup(
       new THREE.LineBasicMaterial({
         color: isBp ? 0x38bdf8 : 0x64748b,
         transparent: true,
-        opacity: isTextured ? 0.12 : isBp ? 0.22 : 0.16,
+        opacity: isTextured ? 0.12 : isBp ? 0.24 : 0.22,
         depthWrite: false,
       })
     );
@@ -1780,9 +1884,9 @@ function buildFourWallWireframeRoomGroup(
       const polyGridLines = new THREE.LineSegments(
         polyGridGeo,
         new THREE.LineBasicMaterial({
-          color: isBp ? 0x38bdf8 : 0x475569,
+          color: isBp ? 0x38bdf8 : 0x64748b,
           transparent: true,
-          opacity: isTextured ? 0.16 : isBp ? 0.24 : 0.18,
+          opacity: isTextured ? 0.16 : isBp ? 0.24 : 0.22,
           depthWrite: false,
         })
       );
@@ -1797,7 +1901,7 @@ function buildFourWallWireframeRoomGroup(
         new THREE.LineBasicMaterial({
           color: strongLineColor,
           transparent: true,
-          opacity: isTextured ? 0.28 : isBp ? 0.36 : 0.26,
+          opacity: isTextured ? 0.28 : isBp ? 0.65 : 0.78,
           depthWrite: false,
         })
       )
@@ -1819,7 +1923,7 @@ function buildFourWallWireframeRoomGroup(
         new THREE.LineBasicMaterial({
           color: strongLineColor,
           transparent: true,
-          opacity: isBp ? 0.36 : 0.26,
+          opacity: isBp ? 0.65 : 0.78,
           depthWrite: false,
         })
       )
@@ -1850,10 +1954,10 @@ function buildFourWallWireframeRoomGroup(
     0.55
   );
   const ceilMat = new THREE.MeshBasicMaterial({
-    color: isBp ? 0x0b1324 : isTextured ? ceilTint : 0xfbfcfd,
+    color: isBp ? 0x081124 : isTextured ? ceilTint : 0xffffff,
     side: THREE.FrontSide,
     transparent: !isTextured,
-    opacity: isTextured ? 1.0 : isBp ? 0.92 : 0.94,
+    opacity: isTextured ? 1.0 : isBp ? 0.94 : 0.96,
     polygonOffset: true,
     polygonOffsetFactor: 2,
     polygonOffsetUnits: 2,
@@ -1861,6 +1965,29 @@ function buildFourWallWireframeRoomGroup(
   const ceilPlane = new THREE.Mesh(ceilGeo, ceilMat);
   ceilPlane.position.set(0, H, 0);
   ceilingGroup.add(ceilPlane);
+
+  // Crisp ceiling cornice perimeter border in CAD Ink & Blueprint modes
+  if (!isTextured) {
+    const ceilBorderVerts: number[] = [];
+    for (let i = 0; i < polygonVertices.length; i++) {
+      const a = polygonVertices[i];
+      const b = polygonVertices[(i + 1) % polygonVertices.length];
+      ceilBorderVerts.push(a.x, H - 0.003, a.z, b.x, H - 0.003, b.z);
+    }
+    const ceilBorderGeo = new THREE.BufferGeometry();
+    ceilBorderGeo.setAttribute('position', new THREE.Float32BufferAttribute(ceilBorderVerts, 3));
+    ceilingGroup.add(
+      new THREE.LineSegments(
+        ceilBorderGeo,
+        new THREE.LineBasicMaterial({
+          color: strongLineColor,
+          transparent: true,
+          opacity: isBp ? 0.55 : 0.52,
+          depthWrite: false,
+        })
+      )
+    );
+  }
   root.add(ceilingGroup);
 
   // 3. Inward-Facing Wall Sub-Groups (supports 4..8 walls with automatic FrontSide 360° cutaway)
@@ -1923,9 +2050,10 @@ function buildFourWallWireframeRoomGroup(
         ? seg.sourceDataUrl
         : seg.cadWireframeDataUrl;
 
+    const placeholderHex = isBp ? '#081124' : isTextured ? seg.dominantHex || '#e6e8ee' : '#ffffff';
     const wallMat = new THREE.MeshBasicMaterial({
-      color: texUrl ? 0xffffff : isBp ? 0x0f1a2e : 0xf8fafc,
-      map: texUrl ? makeSolidPlaceholderTexture(seg.dominantHex || '#e6e8ee') : null,
+      color: texUrl ? 0xffffff : isBp ? 0x081124 : 0xffffff,
+      map: texUrl ? makeSolidPlaceholderTexture(placeholderHex) : null,
       side: THREE.FrontSide,
       polygonOffset: true,
       polygonOffsetFactor: 2,
@@ -1940,7 +2068,43 @@ function buildFourWallWireframeRoomGroup(
     wallPlane.renderOrder = 2;
     wallGroup.add(wallPlane);
 
-    if (!isTextured) {
+    if (isTextured) {
+      // Architectural 3D baseboard, crown molding, and warm recessed ceiling pot lights in Photo mode
+      const trimMat = new THREE.MeshStandardMaterial({
+        color: sceneData.trimColor ? new THREE.Color(sceneData.trimColor) : 0x4f3a32,
+        roughness: 0.52,
+        metalness: 0.04,
+      });
+      const baseboard = new THREE.Mesh(
+        new THREE.BoxGeometry(seg.lengthM, 0.088, 0.024),
+        trimMat
+      );
+      baseboard.position.set(0, -H * 0.5 + 0.044, 0.012);
+      wallGroup.add(baseboard);
+
+      const crown = new THREE.Mesh(
+        new THREE.BoxGeometry(seg.lengthM, 0.068, 0.042),
+        trimMat.clone()
+      );
+      crown.position.set(0, H * 0.5 - 0.034, 0.021);
+      wallGroup.add(crown);
+
+      const potCount = Math.max(2, Math.min(4, Math.round(seg.lengthM / 1.35)));
+      for (let pi = 0; pi < potCount; pi++) {
+        const px = ((pi + 0.5) / potCount - 0.5) * (seg.lengthM - 0.55);
+        const potLens = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.036, 0.036, 0.012, 12),
+          new THREE.MeshStandardMaterial({
+            color: 0xfffaf0,
+            emissive: 0xffe9c2,
+            emissiveIntensity: 1.5,
+            roughness: 0.15,
+          })
+        );
+        potLens.position.set(px, H * 0.5 - 0.014, 0.16);
+        wallGroup.add(potLens);
+      }
+    } else {
       const hw = seg.lengthM * 0.5;
       const hh = H * 0.5;
       const zOff = 0.004;
@@ -1957,7 +2121,7 @@ function buildFourWallWireframeRoomGroup(
         new THREE.LineBasicMaterial({
           color: lineColor,
           transparent: true,
-          opacity: isBp ? 0.36 : 0.24,
+          opacity: isBp ? 0.55 : 0.68,
           depthWrite: false,
         })
       );
@@ -1968,13 +2132,18 @@ function buildFourWallWireframeRoomGroup(
     root.add(wallGroup);
   }
 
-  // 4. AI-Detected 3D Furniture & Room Objects placed inside the room
+  // 4. Detected 3D Furniture & Room Objects placed inside the room
+  // In CAD Ink / Blueprint modes, style each 3D object with crisp SketchUp-style white clay + ink outlines.
   if (sceneData.objects.length > 0) {
     const objectsGroup = new THREE.Group();
     objectsGroup.name = 'Replica_DetectedObjects';
     objectsGroup.userData.isDetectedObjectsGroup = true;
     for (const obj of sceneData.objects) {
-      objectsGroup.add(buildReplicaObjectMesh(obj, H));
+      const objMesh = buildReplicaObjectMesh(obj, H);
+      if (!isTextured) {
+        applyCadSketchStyling(objMesh, renderMode);
+      }
+      objectsGroup.add(objMesh);
     }
     root.add(objectsGroup);
   }
@@ -2053,11 +2222,15 @@ function disposeGroupChildren(parent: THREE.Group): void {
         const mat = node.material;
         if (Array.isArray(mat)) {
           mat.forEach((m) => {
-            if ('map' in m && m.map) (m.map as THREE.Texture).dispose();
+            if (!m.userData?.sharedTexture && 'map' in m && m.map) {
+              (m.map as THREE.Texture).dispose();
+            }
             m.dispose();
           });
         } else if (mat) {
-          if ('map' in mat && mat.map) (mat.map as THREE.Texture).dispose();
+          if (!mat.userData?.sharedTexture && 'map' in mat && mat.map) {
+            (mat.map as THREE.Texture).dispose();
+          }
           mat.dispose();
         }
       }
@@ -2075,7 +2248,8 @@ function disposeGroupChildren(parent: THREE.Group): void {
  */
 export function createRoomReplicaRig(
   parent: THREE.Group,
-  onTextureReady?: () => void
+  onTextureReady?: () => void,
+  textures?: ProceduralTextureSet
 ): RoomReplicaRigHandle {
   const group = new THREE.Group();
   group.name = 'AxisPole_RoomReplica';
@@ -2121,7 +2295,8 @@ export function createRoomReplicaRig(
             sceneData.fourWallRoom,
             renderMode,
             maxAnisotropy,
-            onTextureReady
+            onTextureReady,
+            textures
           )
         );
       } else if (hasDepthMesh && sceneData.depthMesh) {

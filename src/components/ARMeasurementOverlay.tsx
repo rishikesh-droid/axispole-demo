@@ -1073,6 +1073,18 @@ export function ARMeasurementOverlay({
                 </div>
               </div>
 
+              {(displayWidthM < 3.66 || displayDepthM < 3.66) && (
+                <div
+                  data-testid="ar-clearance-warning"
+                  className="px-3 py-1 bg-rose-500/20 border-b border-rose-400/35 text-rose-200 text-[10.5px] font-medium flex items-center gap-1.5"
+                >
+                  <AlertCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" aria-hidden="true" />
+                  <span>
+                    Tight clearance — X-POLE recommends at least 6 ft (1.83 m) radius around the pole.
+                  </span>
+                </div>
+              )}
+
               {/* Material Finish PFPs + Spin + Use This Fit (3D Room Replica Capture) */}
               <div className="px-2.5 py-1.5 flex items-center justify-between gap-2">
                 <div className="flex items-center gap-1" role="group" aria-label="Pole finish in AR">

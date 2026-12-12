@@ -1680,6 +1680,14 @@ export function RoomCaptureModal({
                     {Math.floor(liveEstimatedDims.ceilingHeightCm / 30.48)}&apos;
                     {Math.round((liveEstimatedDims.ceilingHeightCm % 30.48) / 2.54)}&quot;)
                   </div>
+                  {(liveEstimatedDims.roomWidthM < 3.66 || liveEstimatedDims.roomDepthM < 3.66) && (
+                    <div
+                      data-testid="capture-clearance-warning"
+                      className="mt-1.5 px-2 py-1 rounded-md bg-rose-500/18 border border-rose-500/40 text-rose-400 text-[9.5px] font-medium leading-tight"
+                    >
+                      Below 6 ft (1.83 m) clearance radius — ring will show red.
+                    </div>
+                  )}
                 </div>
               )}
 

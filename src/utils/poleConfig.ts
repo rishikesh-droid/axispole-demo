@@ -26,14 +26,22 @@ import {
   resolveXPoleConfiguration,
 } from '../data/xpoleCatalog';
 
+import type { RoomPoint2D } from '../types/pole';
+import {
+  clampPointInsidePolygon,
+  distanceToPolygonEdges,
+  isDefaultRectangularRoom,
+  isPointInsidePolygon,
+} from './roomPolygon';
+
 export const MIN_ROOM_SIZE_M = 3.0;
 export const DEV_MIN_ROOM_SIZE_M = 1.5;
-export const MAX_ROOM_SIZE_M = 10.5;
+export const MAX_ROOM_SIZE_M = 20.0;
 /** Default minimum safe clearance radius: 6 ft (1.83 m) */
 export const MIN_WALL_CLEARANCE_M = 1.83;
-/** Dev Test (No Clearance) physical flange margin only */
+/** Physical flange margin for interior clamping when a room is smaller than X-POLE min clearance */
 export const DEV_MIN_WALL_CLEARANCE_M = 0.2;
-export const MAX_POLES_IN_STUDIO = 24;
+export const MAX_POLES_IN_STUDIO = 64;
 
 export interface ClearanceObstacle {
   x: number;
@@ -525,7 +533,7 @@ export const DEFAULT_CONFIG: PoleRigConfig = {
   isSpinning: true,
   spinRpm: 18,
   environment: 'studio',
-  lighting: 'mood-neon',
+  lighting: 'studio-daylight',
   roomWidthM: 5.4,
   roomDepthM: 5.2,
   showClearanceRing: true,
@@ -534,6 +542,9 @@ export const DEFAULT_CONFIG: PoleRigConfig = {
   vaultAngleDeg: 22,
   priceTier: 'retail',
   heightUnit: 'ft',
+  roomWallCount: 4,
+  roomShapePreset: 'rect-4',
+  roomPolygon: undefined,
 };
 
 /**
@@ -690,7 +701,8 @@ export function clampPolePosition(
   otherPoles: Pick<PoleInstance, 'x' | 'z'>[] = [],
   enforceMinClearance = true,
   clearanceRadiusM = MIN_WALL_CLEARANCE_M,
-  obstacles: ClearanceObstacle[] = []
+  obstacles: ClearanceObstacle[] = [],
+  roomPolygon?: RoomPoint2D[]
 ): PoleClampResult {
   const minWallMarginM = getWallClearanceMarginM(
     mountId,
@@ -699,14 +711,29 @@ export function clampPolePosition(
   );
   const safeW = Math.max(DEV_MIN_ROOM_SIZE_M, roomWidthM);
   const safeD = Math.max(DEV_MIN_ROOM_SIZE_M, roomDepthM);
+  const useCustomPoly =
+    Boolean(roomPolygon && roomPolygon.length >= 4) &&
+    !isDefaultRectangularRoom(safeW, safeD, roomPolygon);
 
   const maxX = Math.max(0, safeW / 2 - minWallMarginM);
   const maxZ = Math.max(0, safeD / 2 - minWallMarginM);
 
-  let x = Math.max(-maxX, Math.min(maxX, rawX));
-  let z = Math.max(-maxZ, Math.min(maxZ, rawZ));
-  let hitWallBoundary =
-    Math.abs(rawX) > maxX + 1e-4 || Math.abs(rawZ) > maxZ + 1e-4;
+  let x = rawX;
+  let z = rawZ;
+  let hitWallBoundary = false;
+
+  if (useCustomPoly && roomPolygon) {
+    // Allow pole anywhere inside the polygon with physical margin; clearance violation turns ring red
+    const insideClamp = clampPointInsidePolygon(rawX, rawZ, roomPolygon, 0.25);
+    x = insideClamp.x;
+    z = insideClamp.z;
+    hitWallBoundary = insideClamp.clamped || insideClamp.wallDistanceM < minWallMarginM - 1e-3;
+  } else {
+    x = Math.max(-maxX, Math.min(maxX, rawX));
+    z = Math.max(-maxZ, Math.min(maxZ, rawZ));
+    hitWallBoundary =
+      Math.abs(rawX) > maxX + 1e-4 || Math.abs(rawZ) > maxZ + 1e-4;
+  }
   let hitPoleBoundary = false;
 
   const minPoleDist = getMinPoleSeparationM(
@@ -807,17 +834,27 @@ export function isPositionValidForNewPole(
   mountId: BaseMountId = 'permanent-ceiling',
   enforceMinClearance = true,
   clearanceRadiusM = MIN_WALL_CLEARANCE_M,
-  obstacles: ClearanceObstacle[] = []
+  obstacles: ClearanceObstacle[] = [],
+  roomPolygon?: RoomPoint2D[]
 ): boolean {
   const wallMargin = getWallClearanceMarginM(
     mountId,
     enforceMinClearance,
     clearanceRadiusM
   );
-  const maxX = roomWidthM / 2 - wallMargin;
-  const maxZ = roomDepthM / 2 - wallMargin;
-  if (maxX < -1e-4 || maxZ < -1e-4) return false;
-  if (Math.abs(x) > maxX + 1e-4 || Math.abs(z) > maxZ + 1e-4) return false;
+  const useCustomPoly =
+    Boolean(roomPolygon && roomPolygon.length >= 4) &&
+    !isDefaultRectangularRoom(roomWidthM, roomDepthM, roomPolygon);
+
+  if (useCustomPoly && roomPolygon) {
+    if (!isPointInsidePolygon(x, z, roomPolygon)) return false;
+    if (distanceToPolygonEdges(x, z, roomPolygon) < wallMargin - 1e-3) return false;
+  } else {
+    const maxX = roomWidthM / 2 - wallMargin;
+    const maxZ = roomDepthM / 2 - wallMargin;
+    if (maxX < -1e-4 || maxZ < -1e-4) return false;
+    if (Math.abs(x) > maxX + 1e-4 || Math.abs(z) > maxZ + 1e-4) return false;
+  }
 
   const minSep = getMinPoleSeparationM(
     mountId,
@@ -852,7 +889,8 @@ export function findAvailablePoleSlot(
   enforceMinClearance = true,
   preferred?: { x: number; z: number },
   clearanceRadiusM = MIN_WALL_CLEARANCE_M,
-  obstacles: ClearanceObstacle[] = []
+  obstacles: ClearanceObstacle[] = [],
+  roomPolygon?: RoomPoint2D[]
 ): { x: number; z: number } | null {
   if (existingPoles.length >= MAX_POLES_IN_STUDIO) return null;
 
@@ -861,12 +899,15 @@ export function findAvailablePoleSlot(
     enforceMinClearance,
     clearanceRadiusM
   );
+  const useCustomPoly =
+    Boolean(roomPolygon && roomPolygon.length >= 4) &&
+    !isDefaultRectangularRoom(roomWidthM, roomDepthM, roomPolygon);
   const maxX = roomWidthM / 2 - wallMargin;
   const maxZ = roomDepthM / 2 - wallMargin;
-  if (maxX < -1e-4 || maxZ < -1e-4) return null;
+  if (!useCustomPoly && (maxX < -1e-4 || maxZ < -1e-4)) return null;
 
-  const safeMaxX = Math.max(0, maxX);
-  const safeMaxZ = Math.max(0, maxZ);
+  const safeMaxX = Math.max(0, useCustomPoly ? roomWidthM / 2 - 0.25 : maxX);
+  const safeMaxZ = Math.max(0, useCustomPoly ? roomDepthM / 2 - 0.25 : maxZ);
   const minSep = getMinPoleSeparationM(
     mountId,
     mountId,
@@ -891,7 +932,8 @@ export function findAvailablePoleSlot(
         mountId,
         enforceMinClearance,
         clearanceRadiusM,
-        obstacles
+        obstacles,
+        roomPolygon
       )
     ) {
       return { x: px, z: pz };
@@ -910,7 +952,8 @@ export function findAvailablePoleSlot(
       mountId,
       enforceMinClearance,
       clearanceRadiusM,
-      obstacles
+      obstacles,
+      roomPolygon
     )
   ) {
     return { x: 0, z: 0 };
@@ -946,7 +989,8 @@ export function findAvailablePoleSlot(
         mountId,
         enforceMinClearance,
         clearanceRadiusM,
-        obstacles
+        obstacles,
+        roomPolygon
       )
     ) {
       return { x, z };
@@ -954,7 +998,10 @@ export function findAvailablePoleSlot(
   }
 
   // 4. Exhaustive deterministic grid search across [-safeMaxX, safeMaxX] × [-safeMaxZ, safeMaxZ]
-  const step = enforceMinClearance ? 0.16 : 0.12;
+  const step = Math.max(
+    enforceMinClearance ? 0.16 : 0.12,
+    Math.max(safeMaxX, safeMaxZ) / 28
+  );
   const xs: number[] = [-safeMaxX, 0, safeMaxX];
   for (let gx = -safeMaxX + step; gx < safeMaxX - 1e-4; gx += step) {
     xs.push(gx);
@@ -967,6 +1014,11 @@ export function findAvailablePoleSlot(
   let best: { x: number; z: number; score: number } | null = null;
   for (const rawX of xs) {
     for (const rawZ of zs) {
+      if (useCustomPoly && roomPolygon) {
+        if (!isPointInsidePolygon(rawX, rawZ, roomPolygon)) continue;
+        if (distanceToPolygonEdges(rawX, rawZ, roomPolygon) < wallMargin - 1e-3) continue;
+      }
+
       let nearest = Infinity;
       for (const p of existingPoles) {
         const d = Math.hypot(rawX - p.x, rawZ - p.z);
@@ -1012,7 +1064,8 @@ export function canFitAdditionalPole(
   mountId: BaseMountId = 'permanent-ceiling',
   enforceMinClearance = true,
   clearanceRadiusM = MIN_WALL_CLEARANCE_M,
-  obstacles: ClearanceObstacle[] = []
+  obstacles: ClearanceObstacle[] = [],
+  roomPolygon?: RoomPoint2D[]
 ): boolean {
   return (
     findAvailablePoleSlot(
@@ -1023,7 +1076,8 @@ export function canFitAdditionalPole(
       enforceMinClearance,
       undefined,
       clearanceRadiusM,
-      obstacles
+      obstacles,
+      roomPolygon
     ) !== null
   );
 }
@@ -1041,7 +1095,8 @@ export function tryCreateNextPoleInstance(
   mountId: BaseMountId = 'permanent-ceiling',
   preferred?: { x: number; z: number },
   clearanceRadiusM = MIN_WALL_CLEARANCE_M,
-  obstacles: ClearanceObstacle[] = []
+  obstacles: ClearanceObstacle[] = [],
+  roomPolygon?: RoomPoint2D[]
 ): PoleInstance | null {
   const slot = findAvailablePoleSlot(
     existingPoles,
@@ -1051,7 +1106,8 @@ export function tryCreateNextPoleInstance(
     enforceMinClearance,
     preferred,
     clearanceRadiusM,
-    obstacles
+    obstacles,
+    roomPolygon
   );
   if (!slot) return null;
 
@@ -1435,6 +1491,109 @@ export function analyzeFloorClearance(
     status: 'restricted',
     label: 'Clearance Restricted',
     recommendation: `${availableRadiusM.toFixed(2)}m radius below ${minClearRadiusM.toFixed(2)}m safe envelope.`,
+  };
+}
+
+export interface RoomPoleClearanceEvaluation {
+  hasViolation: boolean;
+  violatedPoleIds: string[];
+  requiredRadiusM: number;
+  minObservedWallDistM: number;
+  message: string | null;
+}
+
+/**
+ * Evaluates every pole in the room against strict X-POLE minimum wall clearance,
+ * custom N-wall polygon edges, inter-pole separation, and room obstacles.
+ * Poles are always kept visible; violating poles are flagged so their floor ring turns red
+ * and a concise clearance notice is displayed.
+ */
+export function evaluateRoomPoleClearance(
+  poles: Pick<PoleInstance, 'id' | 'x' | 'z'>[],
+  roomWidthM: number,
+  roomDepthM: number,
+  clearanceRadiusM = MIN_WALL_CLEARANCE_M,
+  roomPolygon?: RoomPoint2D[],
+  obstacles: ClearanceObstacle[] = []
+): RoomPoleClearanceEvaluation {
+  const reqR = Math.max(MIN_WALL_CLEARANCE_M, clearanceRadiusM);
+  const useCustomPoly =
+    Boolean(roomPolygon && roomPolygon.length >= 4) &&
+    !isDefaultRectangularRoom(roomWidthM, roomDepthM, roomPolygon);
+  const halfW = roomWidthM * 0.5;
+  const halfD = roomDepthM * 0.5;
+
+  const violated: string[] = [];
+  let minWallDistM = Infinity;
+  let roomTooSmall = false;
+  let wallViolation = false;
+  let poleViolation = false;
+  let obstacleViolation = false;
+
+  if (!useCustomPoly && (halfW < reqR - 1e-3 || halfD < reqR - 1e-3)) {
+    roomTooSmall = true;
+  }
+
+  for (let i = 0; i < poles.length; i++) {
+    const p = poles[i];
+    let bad = false;
+
+    const wallDist =
+      useCustomPoly && roomPolygon
+        ? isPointInsidePolygon(p.x, p.z, roomPolygon)
+          ? distanceToPolygonEdges(p.x, p.z, roomPolygon)
+          : 0
+        : Math.max(
+            0,
+            Math.min(halfW - Math.abs(p.x), halfD - Math.abs(p.z))
+          );
+
+    if (wallDist < minWallDistM) minWallDistM = wallDist;
+
+    if (wallDist < reqR - 1e-2) {
+      bad = true;
+      wallViolation = true;
+    }
+
+    for (let j = 0; j < poles.length; j++) {
+      if (i === j) continue;
+      if (Math.hypot(p.x - poles[j].x, p.z - poles[j].z) < reqR - 1e-2) {
+        bad = true;
+        poleViolation = true;
+      }
+    }
+
+    for (const obs of obstacles) {
+      if (distanceToObstacleM(p.x, p.z, obs) < reqR - 1e-2) {
+        bad = true;
+        obstacleViolation = true;
+      }
+    }
+
+    if (bad) violated.push(p.id);
+  }
+
+  const hasViolation = violated.length > 0 || roomTooSmall;
+  const reqFt = Math.round(reqR * 3.28084);
+  let message: string | null = null;
+  if (hasViolation) {
+    if (roomTooSmall) {
+      message = `Insufficient clearance — X-POLE requires at least ${reqFt} ft (${reqR.toFixed(2)} m) radius around the pole.`;
+    } else if (poleViolation) {
+      message = `Poles too close — keep at least ${reqFt} ft (${reqR.toFixed(2)} m) minimum spacing.`;
+    } else if (obstacleViolation) {
+      message = `Object inside ${reqFt} ft (${reqR.toFixed(2)} m) minimum clearance zone.`;
+    } else if (wallViolation) {
+      message = `Wall too close (${Math.max(0, minWallDistM).toFixed(2)} m) — minimum ${reqFt} ft (${reqR.toFixed(2)} m) clearance required.`;
+    }
+  }
+
+  return {
+    hasViolation,
+    violatedPoleIds: violated,
+    requiredRadiusM: reqR,
+    minObservedWallDistM: Number.isFinite(minWallDistM) ? Number(minWallDistM.toFixed(2)) : 0,
+    message,
   };
 }
 

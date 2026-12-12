@@ -11,7 +11,10 @@ import type {
   PoleFinishId,
   PoleInstance,
   PoleRigConfig,
+  ReplicaRenderMode,
+  RoomPoint2D,
   RoomReplicaScene,
+  RoomShapePresetId,
   RoomWallViewMode,
   ViewportMode,
   WallCaptureOrientation,
@@ -24,13 +27,23 @@ import {
   clampPolePosition,
   createInitialPoles,
   DEFAULT_CONFIG,
-  getMinRoomSizeM,
   isDarkLighting,
   MAX_CEILING_HEIGHT_CM,
+  MAX_ROOM_SIZE_M,
   MIN_CEILING_HEIGHT_CM,
+  MIN_ROOM_SIZE_M,
   reconcilePolesForCeilingHeight,
   tryCreateNextPoleInstance,
 } from './utils/poleConfig';
+import {
+  computePolygonBounds,
+  findDeepestInteriorPoint,
+  generateRoomPolygon,
+  MAX_CUSTOM_WALLS,
+  MIN_CUSTOM_WALLS,
+  recenterPolygon,
+  scalePolygonToDimensions,
+} from './utils/roomPolygon';
 import { generateXPoleQuote } from './data/xpoleCatalog';
 import { soundFx } from './utils/soundFx';
 import {
@@ -58,6 +71,7 @@ import { PoleContextMenu } from './components/PoleContextMenu';
 import { Modals } from './components/Modals';
 import { ARMeasurementOverlay } from './components/ARMeasurementOverlay';
 import { RoomCaptureModal } from './components/RoomCaptureModal';
+import { InstallDemoVideoModal } from './components/InstallDemoVideoModal';
 import type { CadFormat } from './three/cadExporter';
 import {
   clearGlbRoomCache,
@@ -105,6 +119,7 @@ export default function App() {
   const [arUploadedPhotoUrl, setArUploadedPhotoUrl] = useState<string | null>(null);
   const [roomReplica, setRoomReplica] = useState<RoomReplicaScene | null>(null);
   const [showInferredObjects, setShowInferredObjects] = useState(true);
+  const [replicaRenderMode, setReplicaRenderMode] = useState<ReplicaRenderMode>('wireframe');
   const [replicaWallViewMode, setReplicaWallViewMode] = useState<RoomWallViewMode>('full');
   const [showReplicaDimensions, setShowReplicaDimensions] = useState(false);
   const [isImportingGlb, setIsImportingGlb] = useState(false);
@@ -219,18 +234,20 @@ export default function App() {
         config.roomWidthM,
         config.roomDepthM,
         config.mount,
-        config.enforceMinClearance,
+        true,
         config.clearanceRadiusM,
-        activeObstacles
+        activeObstacles,
+        config.environment === 'replica' ? undefined : config.roomPolygon
       ),
     [
       poles,
       config.roomWidthM,
       config.roomDepthM,
       config.mount,
-      config.enforceMinClearance,
       config.clearanceRadiusM,
       activeObstacles,
+      config.environment,
+      config.roomPolygon,
     ]
   );
 
@@ -258,10 +275,9 @@ export default function App() {
             }
           : patch;
 
-        const nextEnforce = safePatch.enforceMinClearance ?? prev.enforceMinClearance;
         const nextClearanceRadiusM = safePatch.clearanceRadiusM ?? prev.clearanceRadiusM;
-        // Captured 4-wall room replicas preserve exact calculated rectangular dimensions (even narrow corridors >= 1.5m)
-        const minRoom = nextEnv === 'replica' ? 1.5 : getMinRoomSizeM(nextEnforce);
+        // Captured room replicas preserve exact measured dimensions (>= 1.5m), while studio rooms enforce MIN_ROOM_SIZE_M
+        const minRoom = nextEnv === 'replica' ? 1.5 : MIN_ROOM_SIZE_M;
         const nextCeilingCm =
           safePatch.ceilingHeightCm !== undefined
             ? Math.max(
@@ -269,20 +285,41 @@ export default function App() {
                 Math.min(MAX_CEILING_HEIGHT_CM, Math.round(safePatch.ceilingHeightCm))
               )
             : prev.ceilingHeightCm;
-        const next = {
+        const nextWidthM = Math.max(
+          minRoom,
+          Math.min(MAX_ROOM_SIZE_M, safePatch.roomWidthM ?? prev.roomWidthM)
+        );
+        const nextDepthM = Math.max(
+          minRoom,
+          Math.min(MAX_ROOM_SIZE_M, safePatch.roomDepthM ?? prev.roomDepthM)
+        );
+
+        let nextPolygon =
+          safePatch.roomPolygon !== undefined ? safePatch.roomPolygon : prev.roomPolygon;
+        if (
+          safePatch.roomPolygon === undefined &&
+          prev.roomPolygon &&
+          prev.roomPolygon.length >= 4 &&
+          (safePatch.roomWidthM !== undefined || safePatch.roomDepthM !== undefined)
+        ) {
+          nextPolygon = scalePolygonToDimensions(prev.roomPolygon, nextWidthM, nextDepthM);
+        }
+
+        const next: PoleRigConfig = {
           ...prev,
           ...safePatch,
           ceilingHeightCm: nextCeilingCm,
-          enforceMinClearance: nextEnforce,
+          enforceMinClearance: true,
           clearanceRadiusM: nextClearanceRadiusM,
-          roomWidthM: Math.max(minRoom, safePatch.roomWidthM ?? prev.roomWidthM),
-          roomDepthM: Math.max(minRoom, safePatch.roomDepthM ?? prev.roomDepthM),
+          roomWidthM: nextWidthM,
+          roomDepthM: nextDepthM,
+          roomPolygon: nextPolygon,
         };
 
         const needsRoomClamp =
           safePatch.roomWidthM !== undefined ||
           safePatch.roomDepthM !== undefined ||
-          safePatch.enforceMinClearance !== undefined ||
+          safePatch.roomPolygon !== undefined ||
           safePatch.clearanceRadiusM !== undefined ||
           safePatch.mount !== undefined ||
           safePatch.environment !== undefined;
@@ -307,9 +344,10 @@ export default function App() {
                   next.roomDepthM,
                   next.mount,
                   placed,
-                  next.enforceMinClearance,
+                  true,
                   next.clearanceRadiusM,
-                  nextObstacles
+                  nextObstacles,
+                  next.environment === 'replica' ? undefined : next.roomPolygon
                 );
                 placed.push({ ...p, x: c.x, z: c.z });
               }
@@ -322,6 +360,115 @@ export default function App() {
       });
     },
     [roomReplica]
+  );
+
+  const handleChangeRoomShape = useCallback(
+    (preset: RoomShapePresetId, wallCount: number) => {
+      soundFx.playDetent();
+      const clampedWalls = Math.max(
+        MIN_CUSTOM_WALLS,
+        Math.min(MAX_CUSTOM_WALLS, Math.round(wallCount))
+      );
+      setConfig((prev) => {
+        const nextEnv = prev.environment === 'replica' ? 'studio' : prev.environment;
+        const isRect4 = preset === 'rect-4' && clampedWalls === 4;
+        const generated = isRect4
+          ? undefined
+          : generateRoomPolygon(clampedWalls, prev.roomWidthM, prev.roomDepthM, preset);
+        const next: PoleRigConfig = {
+          ...prev,
+          environment: nextEnv,
+          roomWallCount: clampedWalls,
+          roomShapePreset: isRect4 ? 'rect-4' : preset,
+          roomPolygon: generated,
+        };
+        setPoles((prevPoles) => {
+          const placed: PoleInstance[] = [];
+          const deepAnchor = generated ? findDeepestInteriorPoint(generated) : null;
+          for (let idx = 0; idx < prevPoles.length; idx++) {
+            const p = prevPoles[idx];
+            const seedX = prevPoles.length === 1 && deepAnchor ? deepAnchor.x : p.x;
+            const seedZ = prevPoles.length === 1 && deepAnchor ? deepAnchor.z : p.z;
+            const c = clampPolePosition(
+              seedX,
+              seedZ,
+              next.roomWidthM,
+              next.roomDepthM,
+              next.mount,
+              placed,
+              true,
+              next.clearanceRadiusM,
+              [],
+              next.roomPolygon
+            );
+            placed.push({ ...p, x: c.x, z: c.z });
+          }
+          return placed;
+        });
+        return next;
+      });
+    },
+    []
+  );
+
+  const handleUpdateRoomPolygon = useCallback(
+    (nextPoly: RoomPoint2D[], commitRecenter = false) => {
+      if (nextPoly.length < MIN_CUSTOM_WALLS) return;
+      let finalPoly = nextPoly;
+      let shiftX = 0;
+      let shiftZ = 0;
+
+      if (commitRecenter) {
+        const rec = recenterPolygon(nextPoly);
+        finalPoly = rec.polygon;
+        shiftX = rec.shiftX;
+        shiftZ = rec.shiftZ;
+      }
+
+      const bounds = computePolygonBounds(finalPoly);
+      const nextWidthM = Number(
+        Math.max(MIN_ROOM_SIZE_M, Math.min(MAX_ROOM_SIZE_M, bounds.widthM)).toFixed(2)
+      );
+      const nextDepthM = Number(
+        Math.max(MIN_ROOM_SIZE_M, Math.min(MAX_ROOM_SIZE_M, bounds.depthM)).toFixed(2)
+      );
+
+      setConfig((prev) => {
+        const next: PoleRigConfig = {
+          ...prev,
+          environment: prev.environment === 'replica' ? 'studio' : prev.environment,
+          roomWallCount: finalPoly.length,
+          roomShapePreset: 'custom',
+          roomPolygon: finalPoly,
+          roomWidthM: nextWidthM,
+          roomDepthM: nextDepthM,
+        };
+
+        if (commitRecenter) {
+          setPoles((prevPoles) => {
+            const placed: PoleInstance[] = [];
+            for (const p of prevPoles) {
+              const c = clampPolePosition(
+                p.x + shiftX,
+                p.z + shiftZ,
+                next.roomWidthM,
+                next.roomDepthM,
+                next.mount,
+                placed,
+                true,
+                next.clearanceRadiusM,
+                [],
+                finalPoly
+              );
+              placed.push({ ...p, x: c.x, z: c.z });
+            }
+            return placed;
+          });
+        }
+        return next;
+      });
+    },
+    []
   );
 
   const handleChangePoleById = useCallback(
@@ -365,12 +512,13 @@ export default function App() {
         poles,
         config.roomWidthM,
         config.roomDepthM,
-        config.enforceMinClearance,
+        true,
         config.ceilingHeightCm,
         config.mount,
         preferredPos,
         config.clearanceRadiusM,
-        activeObstacles
+        activeObstacles,
+        config.environment === 'replica' ? undefined : config.roomPolygon
       );
       if (!newPole) return;
       soundFx.playMetalSeat();
@@ -386,10 +534,11 @@ export default function App() {
       poles,
       config.roomWidthM,
       config.roomDepthM,
-      config.enforceMinClearance,
       config.ceilingHeightCm,
       config.mount,
       config.clearanceRadiusM,
+      config.environment,
+      config.roomPolygon,
       activeObstacles,
       viewportMode,
     ]
@@ -436,9 +585,10 @@ export default function App() {
           config.roomDepthM,
           config.mount,
           others,
-          config.enforceMinClearance,
+          true,
           config.clearanceRadiusM,
-          activeObstacles
+          activeObstacles,
+          config.environment === 'replica' ? undefined : config.roomPolygon
         );
         setLastClamp(c);
         return prev.map((p) => (p.id === poleId ? { ...p, x: c.x, z: c.z } : p));
@@ -448,8 +598,9 @@ export default function App() {
       config.mount,
       config.roomWidthM,
       config.roomDepthM,
-      config.enforceMinClearance,
       config.clearanceRadiusM,
+      config.environment,
+      config.roomPolygon,
       activeObstacles,
     ]
   );
@@ -516,20 +667,6 @@ export default function App() {
     viewportRef.current?.focusCamera('full-rig');
   }, [selectedPart]);
 
-  const handleLaunchAssemblyDemo = useCallback((mode: 'assemble' | 'dismantle') => {
-    soundFx.playDetent();
-    setViewportMode('3d');
-    setCompareMode(false);
-    setMoveMode(false);
-    setInstallDemoActive(true);
-    setSelectedPart(null);
-    setHighlightFasteners(true);
-    setExplodedFactor(0);
-    setAssemblyProgress(mode === 'assemble' ? 0 : 1);
-    setPlaybackMode(mode);
-    viewportRef.current?.focusCamera('full-rig');
-  }, []);
-
   const stopArCamera = useCallback(() => {
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((t) => t.stop());
@@ -572,6 +709,7 @@ export default function App() {
     (replica: RoomReplicaScene) => {
       soundFx.playMetalSeat();
       setRoomReplica(replica);
+      setReplicaRenderMode(replica.glbRoom ? 'textured' : 'wireframe');
       setReplicaWallViewMode('full');
       setShowReplicaDimensions(false);
       setCaptureRoomOpen(false);
@@ -583,9 +721,6 @@ export default function App() {
       }
 
       const clampedHeightCm = Math.max(214, Math.min(434, Math.round(replica.ceilingHeightCm)));
-      const minSpanForClearance = Math.max(3.66, config.clearanceRadiusM * 2);
-      const needsCompactClearance =
-        replica.roomWidthM < minSpanForClearance || replica.roomDepthM < minSpanForClearance;
       handleChangeConfig({
         environment: 'replica',
         roomWidthM: replica.roomWidthM,
@@ -593,7 +728,7 @@ export default function App() {
         ceilingHeightCm: clampedHeightCm,
         ceilingType: 'flat',
         lighting: 'studio-daylight',
-        ...(needsCompactClearance ? { enforceMinClearance: false } : {}),
+        enforceMinClearance: true,
       });
       setPoles((prev) =>
         prev.map((p) =>
@@ -601,7 +736,7 @@ export default function App() {
         )
       );
     },
-    [activePoleId, config.clearanceRadiusM, handleChangeConfig]
+    [activePoleId, handleChangeConfig]
   );
 
   const handleTriggerImportGlb = useCallback(() => {
@@ -792,6 +927,8 @@ export default function App() {
       data-pole-cm={String(activePole.heightCm)}
       data-cushion-placement={activePole.cushionPlacement}
       data-environment={config.environment}
+      data-room-walls={String(config.roomWallCount ?? 4)}
+      data-room-shape={config.roomShapePreset ?? 'rect-4'}
       data-replica-glb={roomReplica?.glbRoom ? 'true' : 'false'}
       data-replica-glb-rot={String(roomReplica?.glbRoom?.rotationDeg ?? 0)}
       data-replica-objects={String(roomReplica?.objects.length ?? 0)}
@@ -892,7 +1029,7 @@ export default function App() {
             arPartialFloorPoints={arPartialFloorPoints}
             roomReplica={roomReplica}
             showInferredObjects={showInferredObjects}
-            replicaRenderMode="textured"
+            replicaRenderMode={replicaRenderMode}
             replicaWallViewMode={replicaWallViewMode}
             showReplicaDimensions={showReplicaDimensions}
             paused={viewportMode === 'floor-plan' && !arCameraActive}
@@ -900,7 +1037,7 @@ export default function App() {
           />
         </div>
 
-        {/* Interactive 2D Architectural Floor Plan View (directly synced with 3D pole positions) */}
+        {/* Interactive 2D Architectural Floor Plan View (directly synced with 3D pole positions & room walls) */}
         {viewportMode === 'floor-plan' && !arCameraActive && (
           <div className="absolute inset-0 z-10 pt-12 sm:pt-13">
             <FloorPlanView
@@ -918,6 +1055,8 @@ export default function App() {
               onCenterActivePole={handleCenterActivePole}
               onAddPole={() => handleAddPole()}
               onChangeLighting={(lighting) => handleChangeConfig({ lighting })}
+              onChangeRoomShape={handleChangeRoomShape}
+              onUpdateRoomPolygon={handleUpdateRoomPolygon}
               onOpenContextMenu={setContextMenu}
               resetZoomSignal={floorPlanResetZoomSignal}
             />
@@ -927,12 +1066,13 @@ export default function App() {
         {/* Top-Left Translucent Segmented View Mode Bar (3D View | Floor Plan | Pole Installation Demo) */}
         <ViewportModeBar
           viewportMode={viewportMode}
-          installDemoActive={installDemoActive}
+          installDemoActive={activeModal === 'install-demo' || installDemoActive}
           lighting={config.lighting}
           arCameraActive={arCameraActive}
           onChangeViewportMode={(mode) => {
             soundFx.playDetent();
             setContextMenu(null);
+            setActiveModal('none');
             setViewportMode(mode);
             if (mode === '3d' && (installDemoActive || playbackMode !== 'idle')) {
               setInstallDemoActive(false);
@@ -952,8 +1092,9 @@ export default function App() {
             }
           }}
           onLaunchInstallDemo={() => {
+            soundFx.playDetent();
             setContextMenu(null);
-            handleLaunchAssemblyDemo('assemble');
+            setActiveModal('install-demo');
           }}
         />
 
@@ -1018,6 +1159,7 @@ export default function App() {
             setCameraMotion(mode);
           }}
           onFocusCamera={handleFocusCamera}
+          onChangeRoomShape={handleChangeRoomShape}
           contextualStrip={
             <InspectorCallout
               config={activeRigConfig}
@@ -1062,15 +1204,17 @@ export default function App() {
                 if (!installDemoActive) setHighlightFasteners(false);
                 viewportRef.current?.focusCamera('full-rig');
               }}
-              onToggleMinClearance={() =>
-                handleChangeConfig({ enforceMinClearance: !config.enforceMinClearance })
-              }
               arCameraActive={arCameraActive}
               roomReplica={roomReplica}
               showInferredObjects={showInferredObjects}
               onToggleInferredObjects={() => {
                 soundFx.playDetent();
                 setShowInferredObjects((v) => !v);
+              }}
+              replicaRenderMode={replicaRenderMode}
+              onChangeReplicaRenderMode={(mode) => {
+                soundFx.playDetent();
+                setReplicaRenderMode(mode);
               }}
               replicaWallViewMode={replicaWallViewMode}
               onChangeReplicaWallViewMode={(mode) => {
@@ -1222,6 +1366,13 @@ export default function App() {
         onClose={() => setCaptureRoomOpen(false)}
         onGenerateRoom={handleApplyFourWallRoom}
         onTriggerImportGlb={handleTriggerImportGlb}
+      />
+
+      {/* Official X-POLE Installation Demo Video Modal */}
+      <InstallDemoVideoModal
+        open={activeModal === 'install-demo'}
+        lighting={config.lighting}
+        onClose={() => setActiveModal('none')}
       />
 
       {/* Official X-POLE Request Quote, Wholesale Login & CAD Export Modals */}

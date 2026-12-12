@@ -2,6 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   analyzeWallPixelsForWireframe,
+  detectLocalWallObjects,
   estimateFourWallDimensions,
   getVisibleWallSlots,
   rotateWallSlotsClockwise,
@@ -219,5 +220,119 @@ describe('fourWallReconstructor', () => {
     assert.ok(maxEdgeInk > 220, 'expected 1px NMS thinning so the edge does not bloat to 2+ pixels');
     assert.ok(result.cadPixels[bgOffset] > 230, 'expected clean light drafting paper background');
     assert.ok(result.detectedObstacles.length >= 1, 'expected floor-resting block obstacle to be detected');
+  });
+
+  it('produces pure #FFFFFF PhotoCAD drafting paper without shadow wash while tracing chromatic logo borders', () => {
+    const w = 120;
+    const h = 90;
+    const rgba = new Uint8ClampedArray(w * h * 4);
+    // Warm shaded wood wall (mid-dark gray-brown) with an iso-luminant bright blue logo rectangle in the center
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const o = (y * w + x) * 4;
+        const isBlueLogo = x >= 44 && x <= 76 && y >= 24 && y <= 50;
+        if (isBlueLogo) {
+          rgba[o] = 28;
+          rgba[o + 1] = 112;
+          rgba[o + 2] = 235;
+        } else {
+          // Subtle smooth lighting gradient across wall (must stay pure white paper, zero gray wash)
+          const grad = Math.round(98 + (x / w) * 14);
+          rgba[o] = grad + 18;
+          rgba[o + 1] = grad;
+          rgba[o + 2] = grad - 14;
+        }
+        rgba[o + 3] = 255;
+      }
+    }
+
+    const result = analyzeWallPixelsForWireframe(rgba, w, h, 'back');
+    const paperOffset = (12 * w + 12) * 4;
+    assert.equal(result.cadPixels[paperOffset], 255, 'expected pure white #FFFFFF PhotoCAD paper R');
+    assert.equal(result.cadPixels[paperOffset + 1], 255, 'expected pure white #FFFFFF PhotoCAD paper G');
+    assert.equal(result.cadPixels[paperOffset + 2], 255, 'expected pure white #FFFFFF PhotoCAD paper B');
+
+    // Chromatic logo left edge around x = 43..44 should have a crisp dark ink line (< 110)
+    const inkA = result.cadPixels[(36 * w + 43) * 4];
+    const inkB = result.cadPixels[(36 * w + 44) * 4];
+    assert.ok(
+      Math.min(inkA, inkB) < 110,
+      `expected crisp dark PhotoCAD ink along chromatic blue logo border, got (${inkA}, ${inkB})`
+    );
+  });
+
+  it('detectLocalWallObjects ignores vertical wood slats while classifying flanking tall plants and a wide sofa accurately', () => {
+    // Wall 0: Floor-to-ceiling vertical wood slats + two tall green potted plants flanking left & right
+    const w = 160;
+    const h = 120;
+    const plantWallRgba = new Uint8ClampedArray(w * h * 4);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const o = (y * w + x) * 4;
+        // Repeating vertical wood slats from ceiling to floor
+        const isDarkGap = x % 6 < 2;
+        let r = isDarkGap ? 52 : 148;
+        let g = isDarkGap ? 38 : 108;
+        let b = isDarkGap ? 28 : 74;
+
+        // Left tall potted plant (u ~ 0.08..0.28, v ~ 0.34..0.98)
+        const inLeftLeaf = x >= 14 && x <= 44 && y >= 40 && y <= 98;
+        const inLeftPot = x >= 22 && x <= 36 && y > 98 && y <= 118;
+        // Right tall potted plant (u ~ 0.72..0.92, v ~ 0.34..0.98)
+        const inRightLeaf = x >= 116 && x <= 146 && y >= 40 && y <= 98;
+        const inRightPot = x >= 124 && x <= 138 && y > 98 && y <= 118;
+
+        if (inLeftLeaf || inRightLeaf) {
+          r = 38;
+          g = 112;
+          b = 44;
+        } else if (inLeftPot || inRightPot) {
+          r = 34;
+          g = 36;
+          b = 40;
+        }
+        plantWallRgba[o] = r;
+        plantWallRgba[o + 1] = g;
+        plantWallRgba[o + 2] = b;
+        plantWallRgba[o + 3] = 255;
+      }
+    }
+
+    const detectedPlants = detectLocalWallObjects(plantWallRgba, w, h, 0, 2.0, 2.74);
+    const plants = detectedPlants.filter((o) => o.type === 'plant');
+    assert.equal(
+      plants.length,
+      2,
+      `expected 2 flanking potted plants and 0 false slats, got ${JSON.stringify(detectedPlants)}`
+    );
+    assert.ok(
+      plants.every((p) => p.variant === 'tall-tree' && p.heightM >= 1.2 && p.widthM >= 0.3 && p.widthM <= 0.85),
+      `expected tall-tree physical dimensions, got ${JSON.stringify(plants)}`
+    );
+
+    // Wall 1: Clean light-gray corridor wall + wide dark-charcoal floor-resting sofa (u ~ 0.20..0.82, v ~ 0.64..0.98)
+    const sofaWallRgba = new Uint8ClampedArray(w * h * 4);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const o = (y * w + x) * 4;
+        const inSofa = x >= 32 && x <= 132 && y >= 76 && y <= 118;
+        sofaWallRgba[o] = inSofa ? 54 : 226;
+        sofaWallRgba[o + 1] = inSofa ? 56 : 228;
+        sofaWallRgba[o + 2] = inSofa ? 62 : 230;
+        sofaWallRgba[o + 3] = 255;
+      }
+    }
+
+    const detectedSofa = detectLocalWallObjects(sofaWallRgba, w, h, 1, 4.2, 2.74);
+    assert.equal(detectedSofa.length, 1, `expected 1 sofa on side wall, got ${JSON.stringify(detectedSofa)}`);
+    assert.equal(detectedSofa[0].type, 'sofa');
+    assert.ok(
+      detectedSofa[0].widthM >= 1.8 && detectedSofa[0].widthM <= 3.1,
+      `expected realistic sofa width (1.8..3.1m), got ${detectedSofa[0].widthM}m`
+    );
+    assert.ok(
+      detectedSofa[0].depthM >= 0.7 && detectedSofa[0].depthM <= 1.05,
+      `expected realistic sofa depth (0.7..1.05m), got ${detectedSofa[0].depthM}m`
+    );
   });
 });

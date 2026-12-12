@@ -543,8 +543,21 @@ export function analyzeWallPixelsForWireframe(
     }
   }
 
-  // Detail-preserving light 3x3 Gaussian (center weight 6/14) to remove sensor grain while keeping 1px micro-details crisp
+  // PhotoCAD-grade edge-preserving 3x3 bilateral pre-filter on Luma + Chroma (R-G, B-Y)
+  // Flattens wall paint grain, JPEG ringing, and smooth shadow gradients while keeping 1px architectural lines razor-sharp.
+  const chromaA = new Float32Array(total);
+  const chromaB = new Float32Array(total);
+  for (let i = 0; i < total; i++) {
+    const o = i << 2;
+    chromaA[i] = rgba[o] - rgba[o + 1];
+    chromaB[i] = rgba[o + 2] - 0.5 * (rgba[o] + rgba[o + 1]);
+  }
+
   const smooth = new Float32Array(total);
+  const smoothA = new Float32Array(total);
+  const smoothB = new Float32Array(total);
+  const rangeInv = 1 / (22 * 22 * 2);
+
   for (let y = 0; y < height; y++) {
     const y0 = y > 0 ? y - 1 : 0;
     const y1 = y + 1 < height ? y + 1 : height - 1;
@@ -554,21 +567,77 @@ export function analyzeWallPixelsForWireframe(
     for (let x = 0; x < width; x++) {
       const x0 = x > 0 ? x - 1 : 0;
       const x1 = x + 1 < width ? x + 1 : width - 1;
-      smooth[rc + x] =
-        (luma[r0 + x0] * 0.5 +
-          luma[r0 + x] +
-          luma[r0 + x1] * 0.5 +
-          luma[rc + x0] +
-          luma[rc + x] * 6 +
-          luma[rc + x1] +
-          luma[r1 + x0] * 0.5 +
-          luma[r1 + x] +
-          luma[r1 + x1] * 0.5) /
-        12;
+      const cIdx = rc + x;
+      const cL = luma[cIdx];
+
+      const nIdx0 = r0 + x0;
+      const nIdx1 = r0 + x;
+      const nIdx2 = r0 + x1;
+      const nIdx3 = rc + x0;
+      const nIdx4 = rc + x1;
+      const nIdx5 = r1 + x0;
+      const nIdx6 = r1 + x;
+      const nIdx7 = r1 + x1;
+
+      const d0 = luma[nIdx0] - cL;
+      const d1 = luma[nIdx1] - cL;
+      const d2 = luma[nIdx2] - cL;
+      const d3 = luma[nIdx3] - cL;
+      const d4 = luma[nIdx4] - cL;
+      const d5 = luma[nIdx5] - cL;
+      const d6 = luma[nIdx6] - cL;
+      const d7 = luma[nIdx7] - cL;
+
+      const w0 = 0.65 * Math.exp(-d0 * d0 * rangeInv);
+      const w1 = 1.0 * Math.exp(-d1 * d1 * rangeInv);
+      const w2 = 0.65 * Math.exp(-d2 * d2 * rangeInv);
+      const w3 = 1.0 * Math.exp(-d3 * d3 * rangeInv);
+      const wC = 2.4;
+      const w4 = 1.0 * Math.exp(-d4 * d4 * rangeInv);
+      const w5 = 0.65 * Math.exp(-d5 * d5 * rangeInv);
+      const w6 = 1.0 * Math.exp(-d6 * d6 * rangeInv);
+      const w7 = 0.65 * Math.exp(-d7 * d7 * rangeInv);
+      const wSum = w0 + w1 + w2 + w3 + wC + w4 + w5 + w6 + w7;
+
+      smooth[cIdx] =
+        (w0 * luma[nIdx0] +
+          w1 * luma[nIdx1] +
+          w2 * luma[nIdx2] +
+          w3 * luma[nIdx3] +
+          wC * cL +
+          w4 * luma[nIdx4] +
+          w5 * luma[nIdx5] +
+          w6 * luma[nIdx6] +
+          w7 * luma[nIdx7]) /
+        wSum;
+
+      smoothA[cIdx] =
+        (w0 * chromaA[nIdx0] +
+          w1 * chromaA[nIdx1] +
+          w2 * chromaA[nIdx2] +
+          w3 * chromaA[nIdx3] +
+          wC * chromaA[cIdx] +
+          w4 * chromaA[nIdx4] +
+          w5 * chromaA[nIdx5] +
+          w6 * chromaA[nIdx6] +
+          w7 * chromaA[nIdx7]) /
+        wSum;
+
+      smoothB[cIdx] =
+        (w0 * chromaB[nIdx0] +
+          w1 * chromaB[nIdx1] +
+          w2 * chromaB[nIdx2] +
+          w3 * chromaB[nIdx3] +
+          wC * chromaB[cIdx] +
+          w4 * chromaB[nIdx4] +
+          w5 * chromaB[nIdx5] +
+          w6 * chromaB[nIdx6] +
+          w7 * chromaB[nIdx7]) /
+        wSum;
     }
   }
 
-  // Sobel gradients (Gx, Gy) + magnitude for 1px Non-Maximum Suppression
+  // Illumination-aware Multi-Channel Sobel gradients (Luma + Chroma) for crisp PhotoCAD ink lines
   const gxArr = new Float32Array(total);
   const gyArr = new Float32Array(total);
   const mag = new Float32Array(total);
@@ -579,35 +648,75 @@ export function analyzeWallPixelsForWireframe(
     const rc = y * width;
     const r1 = (y + 1) * width;
     for (let x = 1; x < width - 1; x++) {
-      const tl = smooth[r0 + x - 1];
-      const tc = smooth[r0 + x];
-      const tr = smooth[r0 + x + 1];
-      const ml = smooth[rc + x - 1];
-      const mr = smooth[rc + x + 1];
-      const bl = smooth[r1 + x - 1];
-      const bc = smooth[r1 + x];
-      const br = smooth[r1 + x + 1];
-
-      const gx = -tl + tr - 2 * ml + 2 * mr - bl + br;
-      const gy = -tl - 2 * tc - tr + bl + 2 * bc + br;
-      const m = Math.sqrt(gx * gx + gy * gy);
       const idx = rc + x;
-      gxArr[idx] = gx;
-      gyArr[idx] = gy;
+      const gxL =
+        -smooth[r0 + x - 1] +
+        smooth[r0 + x + 1] -
+        2 * smooth[rc + x - 1] +
+        2 * smooth[rc + x + 1] -
+        smooth[r1 + x - 1] +
+        smooth[r1 + x + 1];
+      const gyL =
+        -smooth[r0 + x - 1] -
+        2 * smooth[r0 + x] -
+        smooth[r0 + x + 1] +
+        smooth[r1 + x - 1] +
+        2 * smooth[r1 + x] +
+        smooth[r1 + x + 1];
+
+      const gxA =
+        -smoothA[r0 + x - 1] +
+        smoothA[r0 + x + 1] -
+        2 * smoothA[rc + x - 1] +
+        2 * smoothA[rc + x + 1] -
+        smoothA[r1 + x - 1] +
+        smoothA[r1 + x + 1];
+      const gyA =
+        -smoothA[r0 + x - 1] -
+        2 * smoothA[r0 + x] -
+        smoothA[r0 + x + 1] +
+        smoothA[r1 + x - 1] +
+        2 * smoothA[r1 + x] +
+        smoothA[r1 + x + 1];
+
+      const gxB =
+        -smoothB[r0 + x - 1] +
+        smoothB[r0 + x + 1] -
+        2 * smoothB[rc + x - 1] +
+        2 * smoothB[rc + x + 1] -
+        smoothB[r1 + x - 1] +
+        smoothB[r1 + x + 1];
+      const gyB =
+        -smoothB[r0 + x - 1] -
+        2 * smoothB[r0 + x] -
+        smoothB[r0 + x + 1] +
+        smoothB[r1 + x - 1] +
+        2 * smoothB[r1 + x] +
+        smoothB[r1 + x + 1];
+
+      // Mild shadow-boost so dark doorways/corners preserve crisp architectural lines
+      const shadowBoost = smooth[idx] < 95 ? 1.18 : 1.0;
+      const lumaMag = Math.hypot(gxL, gyL) * shadowBoost;
+      const chromaMag = (Math.hypot(gxA, gyA) + Math.hypot(gxB, gyB)) * 0.28;
+      const m = Math.max(lumaMag, lumaMag * 0.85 + chromaMag);
+
+      gxArr[idx] = Math.abs(gxL) >= Math.abs(gxA) * 0.4 ? gxL : gxA;
+      gyArr[idx] = Math.abs(gyL) >= Math.abs(gyA) * 0.4 ? gyL : gyA;
       mag[idx] = m;
       magSum += m;
     }
   }
 
   const meanMag = magSum / Math.max(1, total);
-  // Adaptive thresholds tuned for fine architectural detail (slats, foliage, lettering, trim)
-  const lowThresh = Math.max(10, meanMag * 0.55);
-  const midThresh = Math.max(22, meanMag * 1.18);
-  const highThresh = Math.max(46, meanMag * 2.35);
+  // Crisp PhotoCAD adaptive thresholds: rejects subtle shadow gradients & paint grain while locking true lines
+  const lowThresh = Math.max(16, meanMag * 0.78);
+  const midThresh = Math.max(30, meanMag * 1.42);
+  const highThresh = Math.max(58, meanMag * 2.55);
 
-  // Canny Non-Maximum Suppression (NMS): thin every edge ridge to strictly 1 pixel wide!
+  // Canny Non-Maximum Suppression (NMS): thin every edge ridge to strictly 1 pixel wide
   const nms = new Float32Array(total);
   const strongMask = new Uint8Array(total);
+  const weakMask = new Uint8Array(total);
 
   for (let y = 1; y < height - 1; y++) {
     const rc = y * width;
@@ -623,21 +732,16 @@ export function analyzeWallPixelsForWireframe(
 
       let m1 = 0;
       let m2 = 0;
-      // Fast 4-sector gradient direction quantization (tan 22.5° ≈ 0.4142, tan 67.5° ≈ 2.4142)
       if (ax > ay * 2.4142) {
-        // Horizontal gradient (vertical edge) -> compare left & right
         m1 = mag[idx - 1];
         m2 = mag[idx + 1];
       } else if (ay > ax * 2.4142) {
-        // Vertical gradient (horizontal edge) -> compare top & bottom
         m1 = mag[idx - width];
         m2 = mag[idx + width];
       } else if ((gx > 0 && gy > 0) || (gx < 0 && gy < 0)) {
-        // 45° diagonal
         m1 = mag[idx - width - 1];
         m2 = mag[idx + width + 1];
       } else {
-        // 135° diagonal
         m1 = mag[idx - width + 1];
         m2 = mag[idx + width - 1];
       }
@@ -646,60 +750,91 @@ export function analyzeWallPixelsForWireframe(
         nms[idx] = m;
         if (m >= midThresh) {
           strongMask[idx] = 1;
+        } else {
+          weakMask[idx] = 1;
         }
       }
     }
   }
 
-  // Hysteresis + Fine Pen Ink Rendering (0.15mm drafting-pen linework on crisp white / deep blueprint)
+  // Two-pass hysteresis propagation so continuous architectural lines (tile joints, door frames, sofa contours)
+  // never break into dashed fragments, while isolated 1-2px sensor speckles on flat walls are completely erased!
+  const linkedMask = new Uint8Array(strongMask);
+  for (let pass = 0; pass < 2; pass++) {
+    for (let y = 1; y < height - 1; y++) {
+      const rc = y * width;
+      for (let x = 1; x < width - 1; x++) {
+        const idx = rc + x;
+        if (weakMask[idx] && !linkedMask[idx]) {
+          if (
+            linkedMask[idx - 1] ||
+            linkedMask[idx + 1] ||
+            linkedMask[idx - width] ||
+            linkedMask[idx + width] ||
+            linkedMask[idx - width - 1] ||
+            linkedMask[idx - width + 1] ||
+            linkedMask[idx + width - 1] ||
+            linkedMask[idx + width + 1]
+          ) {
+            linkedMask[idx] = 1;
+          }
+        }
+      }
+    }
+  }
+
+  // Pure PhotoCAD White-Paper (#FFFFFF) + Jet-Black Architectural Drafting Ink (#12161f)
   const cadPixels = new Uint8ClampedArray(total * 4);
   const blueprintPixels = new Uint8ClampedArray(total * 4);
   const invSpan = 1 / Math.max(1, highThresh - lowThresh);
 
   for (let y = 0; y < height; y++) {
     const rc = y * width;
-    const interiorY = y > 0 && y < height - 1;
+    const interior = y > 0 && y < height - 1;
     for (let x = 0; x < width; x++) {
       const idx = rc + x;
       const o = idx << 2;
       const m = nms[idx];
 
       let edgeStrength = 0;
-      if (m >= midThresh) {
-        // Primary crisp 1px architectural line
-        const t = Math.min(1, (m - lowThresh) * invSpan);
-        edgeStrength = 0.42 + 0.58 * Math.pow(t, 0.7);
-      } else if (m >= lowThresh && interiorY && x > 0 && x < width - 1) {
-        // Hysteresis: keep delicate hairline detail if 8-connected to a strong edge
-        const linked =
-          strongMask[idx - 1] ||
-          strongMask[idx + 1] ||
-          strongMask[idx - width] ||
-          strongMask[idx + width] ||
-          strongMask[idx - width - 1] ||
-          strongMask[idx - width + 1] ||
-          strongMask[idx + width - 1] ||
-          strongMask[idx + width + 1];
-        if (linked) {
-          edgeStrength = 0.34 + 0.32 * Math.min(1, (m - lowThresh) / Math.max(1, midThresh - lowThresh));
-        } else {
-          // Very faint micro-detail whisper for ultra-fine textures (plant leaves, sofa weave, wall lettering)
-          edgeStrength = 0.16 * Math.min(1, (m - lowThresh) / Math.max(1, midThresh - lowThresh));
+      if (strongMask[idx]) {
+        // Check if isolated 1px dot with zero edge neighbors -> suppress speckle unless very strong
+        const hasNeighbor =
+          interior &&
+          x > 0 &&
+          x < width - 1 &&
+          (linkedMask[idx - 1] ||
+            linkedMask[idx + 1] ||
+            linkedMask[idx - width] ||
+            linkedMask[idx + width] ||
+            linkedMask[idx - width - 1] ||
+            linkedMask[idx - width + 1] ||
+            linkedMask[idx + width - 1] ||
+            linkedMask[idx + width + 1]);
+        if (hasNeighbor || m >= highThresh) {
+          const t = Math.min(1, (m - lowThresh) * invSpan);
+          // High-contrast PhotoCAD drafting ink curve: crisp dark strokes, zero muddy gray haze
+          edgeStrength = 0.62 + 0.38 * Math.pow(t, 0.58);
         }
+      } else if (linkedMask[idx]) {
+        // Connected hairline continuation (wall text strokes, tile bevels, plant leaves)
+        const t = Math.min(1, (m - lowThresh) / Math.max(1, midThresh - lowThresh));
+        edgeStrength = 0.44 + 0.32 * t;
       }
 
-      // Ultra-clean drafting paper (#fbfcfd) with subtle 4% ambient luminance shading so room form reads naturally
-      const paperTone = 250 + Math.round(((smooth[idx] / 255) - 0.5) * 10);
-      const inkVal = Math.round(paperTone * (1 - edgeStrength) + 18 * edgeStrength);
-      cadPixels[o] = inkVal;
-      cadPixels[o + 1] = inkVal + (edgeStrength > 0.2 ? 2 : 0);
-      cadPixels[o + 2] = Math.min(255, inkVal + (edgeStrength > 0.2 ? 7 : 2));
+      // Pure #FFFFFF architectural drafting paper (ZERO gray shadow wash!) with crisp #12161f ink
+      const cadR = Math.round(255 * (1 - edgeStrength) + 18 * edgeStrength);
+      const cadG = Math.round(255 * (1 - edgeStrength) + 22 * edgeStrength);
+      const cadB = Math.round(255 * (1 - edgeStrength) + 31 * edgeStrength);
+      cadPixels[o] = cadR;
+      cadPixels[o + 1] = cadG;
+      cadPixels[o + 2] = cadB;
       cadPixels[o + 3] = 255;
 
-      // Blueprint mode: deep midnight navy (#091020) with razor-sharp luminous cyan ink lines
-      const bpR = Math.round(9 * (1 - edgeStrength) + 112 * edgeStrength);
-      const bpG = Math.round(16 * (1 - edgeStrength) + 216 * edgeStrength);
-      const bpB = Math.round(32 * (1 - edgeStrength) + 255 * edgeStrength);
+      // Blueprint mode: deep midnight navy (#081124) with crisp luminous cyan ink (#70ddff)
+      const bpR = Math.round(8 * (1 - edgeStrength) + 112 * edgeStrength);
+      const bpG = Math.round(17 * (1 - edgeStrength) + 221 * edgeStrength);
+      const bpB = Math.round(36 * (1 - edgeStrength) + 255 * edgeStrength);
       blueprintPixels[o] = bpR;
       blueprintPixels[o + 1] = bpG;
       blueprintPixels[o + 2] = bpB;
@@ -808,6 +943,347 @@ export function analyzeWallPixelsForWireframe(
         : '#f4f4f6',
     detectedObstacles: detectedObstacles.slice(0, 2),
   };
+}
+
+/**
+ * Pure, deterministic, zero-API local computer-vision 3D wall-anchored furniture & plant detector.
+ * Runs directly on perspective-rectified wall pixels so `u ∈ [0,1]` maps linearly to exact wall meters
+ * and `v ∈ [0,1]` maps linearly from ceiling (`H`) down to floor (`0`).
+ * Uses per-column upper-wall baselines (`v ∈ [0.06, 0.26]`) to cancel out floor-to-ceiling wood slats
+ * or geometric wall tiles while accurately locking onto floor-standing potted plants, sofas, desks,
+ * cabinets, and chairs with realistic physical dimensions and sampled colors.
+ */
+export function detectLocalWallObjects(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  wallIndex: number,
+  wallLengthM: number,
+  ceilingHeightM: number
+): RawDetectedWallObject[] {
+  if (width < 24 || height < 24 || wallLengthM < 0.8 || ceilingHeightM < 1.5) {
+    return [];
+  }
+
+  const numBins = 32;
+  const topStartY = Math.floor(height * 0.04);
+  const topEndY = Math.max(topStartY + 3, Math.floor(height * 0.22));
+  const scanTopY = Math.floor(height * 0.20);
+  const floorEndY = Math.floor(height * 0.96);
+
+  // 1. Sample per-column (exact x) upper-wall baseline so repeating vertical wood slats,
+  // fluted paneling, and vertical tile seams cancel out completely at any resolution.
+  const colBaseR = new Float32Array(width);
+  const colBaseG = new Float32Array(width);
+  const colBaseB = new Float32Array(width);
+  const sampleRs: number[] = [];
+  const sampleGs: number[] = [];
+  const sampleBs: number[] = [];
+
+  for (let x = 0; x < width; x++) {
+    let sr = 0;
+    let sg = 0;
+    let sb = 0;
+    let cnt = 0;
+    for (let y = topStartY; y < topEndY; y += 2) {
+      const o = (y * width + x) << 2;
+      sr += rgba[o];
+      sg += rgba[o + 1];
+      sb += rgba[o + 2];
+      cnt++;
+    }
+    const r = cnt > 0 ? sr / cnt : 210;
+    const g = cnt > 0 ? sg / cnt : 210;
+    const bl = cnt > 0 ? sb / cnt : 210;
+    colBaseR[x] = r;
+    colBaseG[x] = g;
+    colBaseB[x] = bl;
+    if (x % 4 === 0) {
+      sampleRs.push(r);
+      sampleGs.push(g);
+      sampleBs.push(bl);
+    }
+  }
+
+  const medianOf = (arr: number[]) => {
+    if (arr.length === 0) return 210;
+    const sorted = [...arr].sort((a, b) => a - b);
+    return sorted[Math.floor(sorted.length / 2)];
+  };
+  const globalWallR = medianOf(sampleRs);
+  const globalWallG = medianOf(sampleGs);
+  const globalWallB = medianOf(sampleBs);
+  const wallItselfIsGreen = globalWallG > globalWallR + 12 && globalWallG > globalWallB + 10;
+
+  // 2. Scan each horizontal bin from floor upward to detect strictly floor-anchored foreground volumes
+  const binActive = new Uint8Array(numBins);
+  const binTopV = new Float32Array(numBins);
+  const binGreenRatio = new Float32Array(numBins);
+  const binAvgR = new Float32Array(numBins);
+  const binAvgG = new Float32Array(numBins);
+  const binAvgB = new Float32Array(numBins);
+
+  const lowerCheckStartY = Math.floor(height * 0.66);
+  const xStep = width >= 320 ? 2 : 1;
+  const yStep = height >= 240 ? 2 : 1;
+
+  for (let b = 0; b < numBins; b++) {
+    const x0 = Math.floor((b / numBins) * width);
+    const x1 = Math.max(x0 + 1, Math.floor(((b + 1) / numBins) * width));
+
+    let lowerDiffHits = 0;
+    let lowerSamples = 0;
+    let greenHits = 0;
+    let fgR = 0;
+    let fgG = 0;
+    let fgB = 0;
+    let fgCnt = 0;
+    let highestRowY = floorEndY;
+
+    // Walk row-by-row from floor upward so objects MUST be anchored at the floor
+    // (rejects wall typography, posters, logos, and ceiling fixtures above furniture).
+    let consecutiveMissRows = 0;
+    for (let y = floorEndY - 1; y >= scanTopY; y -= yStep) {
+      let rowHits = 0;
+      let rowSamples = 0;
+      let rowGreen = 0;
+      let rr = 0;
+      let rg = 0;
+      let rb = 0;
+
+      for (let x = x0; x < x1; x += xStep) {
+        const o = (y * width + x) << 2;
+        const r = rgba[o];
+        const g = rgba[o + 1];
+        const bl = rgba[o + 2];
+
+        // Minimum color distance against exact column (+/-2px for tiny perspective tilt)
+        let bestColDiff = 255;
+        const nxMin = Math.max(0, x - 2);
+        const nxMax = Math.min(width - 1, x + 2);
+        for (let nx = nxMin; nx <= nxMax; nx++) {
+          const d =
+            (Math.abs(r - colBaseR[nx]) +
+              Math.abs(g - colBaseG[nx]) +
+              Math.abs(bl - colBaseB[nx])) /
+            3;
+          if (d < bestColDiff) bestColDiff = d;
+        }
+        const globDiff =
+          (Math.abs(r - globalWallR) + Math.abs(g - globalWallG) + Math.abs(bl - globalWallB)) / 3;
+        const bgDiff = Math.min(bestColDiff, globDiff);
+
+        const isFoliageGreen =
+          !wallItselfIsGreen && g > r + 10 && g > bl + 8 && g >= 38 && g <= 195;
+
+        const isForeground = isFoliageGreen || bgDiff >= 34;
+
+        if (isForeground) {
+          rowHits++;
+          rr += r;
+          rg += g;
+          rb += bl;
+          if (isFoliageGreen) rowGreen++;
+        }
+        rowSamples++;
+      }
+
+      const rowRatio = rowSamples > 0 ? rowHits / rowSamples : 0;
+      if (y >= lowerCheckStartY) {
+        lowerDiffHits += rowHits;
+        lowerSamples += rowSamples;
+      }
+
+      if (rowRatio >= 0.42) {
+        consecutiveMissRows = 0;
+        highestRowY = y;
+        fgR += rr;
+        fgG += rg;
+        fgB += rb;
+        fgCnt += rowHits;
+        greenHits += rowGreen;
+      } else if (fgCnt > 0) {
+        consecutiveMissRows++;
+        // Stop cleanly at 2 empty rows so floating wall text/art never bridges onto furniture below
+        if (consecutiveMissRows >= 2) {
+          break;
+        }
+      }
+    }
+
+    const lowerOccupancy = lowerSamples > 0 ? lowerDiffHits / lowerSamples : 0;
+    const heightSpan = (floorEndY - highestRowY) / Math.max(1, height);
+
+    if (lowerOccupancy >= 0.36 && heightSpan >= 0.16 && fgCnt > 0) {
+      binActive[b] = 1;
+      binTopV[b] = highestRowY / Math.max(1, height);
+      binGreenRatio[b] = greenHits / fgCnt;
+      binAvgR[b] = fgR / fgCnt;
+      binAvgG[b] = fgG / fgCnt;
+      binAvgB[b] = fgB / fgCnt;
+    }
+  }
+
+  // Close 1-bin gaps inside wide uniform furniture pieces (e.g. sofa cushion seams or desk legs)
+  for (let b = 1; b < numBins - 1; b++) {
+    if (!binActive[b] && binActive[b - 1] && binActive[b + 1]) {
+      const sameTone =
+        Math.abs(binAvgR[b - 1] - binAvgR[b + 1]) +
+          Math.abs(binAvgG[b - 1] - binAvgG[b + 1]) +
+          Math.abs(binAvgB[b - 1] - binAvgB[b + 1]) <
+        85;
+      const sameHeight = Math.abs(binTopV[b - 1] - binTopV[b + 1]) < 0.14;
+      if (sameTone && sameHeight) {
+        binActive[b] = 1;
+        binTopV[b] = 0.5 * (binTopV[b - 1] + binTopV[b + 1]);
+        binGreenRatio[b] = 0.5 * (binGreenRatio[b - 1] + binGreenRatio[b + 1]);
+        binAvgR[b] = 0.5 * (binAvgR[b - 1] + binAvgR[b + 1]);
+        binAvgG[b] = 0.5 * (binAvgG[b - 1] + binAvgG[b + 1]);
+        binAvgB[b] = 0.5 * (binAvgB[b - 1] + binAvgB[b + 1]);
+      }
+    }
+  }
+
+  // 3. Segment contiguous active bins into distinct 3D objects, splitting on sharp
+  // foliage/color/height transitions (e.g. tall potted plant standing beside a low sofa)
+  const runs: { start: number; end: number }[] = [];
+  let runStart = -1;
+
+  for (let b = 0; b <= numBins; b++) {
+    const active = b < numBins && binActive[b] === 1;
+    let shouldSplit = false;
+    if (active && runStart !== -1 && b > runStart) {
+      const prevGreen = binGreenRatio[b - 1] >= 0.22;
+      const currGreen = binGreenRatio[b] >= 0.22;
+      const heightJump = Math.abs(binTopV[b] - binTopV[b - 1]) > 0.24;
+      const colorJump =
+        Math.abs(binAvgR[b] - binAvgR[b - 1]) +
+          Math.abs(binAvgG[b] - binAvgG[b - 1]) +
+          Math.abs(binAvgB[b] - binAvgB[b - 1]) >
+        125;
+      if (prevGreen !== currGreen || (heightJump && colorJump)) {
+        shouldSplit = true;
+      }
+    }
+
+    if (shouldSplit) {
+      runs.push({ start: runStart, end: b });
+      runStart = b;
+    } else if (active && runStart === -1) {
+      runStart = b;
+    } else if (!active && runStart !== -1) {
+      runs.push({ start: runStart, end: b });
+      runStart = -1;
+    }
+  }
+
+  const results: RawDetectedWallObject[] = [];
+
+  for (const run of runs) {
+    const spanBins = run.end - run.start;
+    const spanFrac = spanBins / numBins;
+
+    // Reject tiny noise (<2 bins) and full-wall lighting shifts (>82% of wall width)
+    if (spanBins < 2 || spanFrac > 0.82) continue;
+
+    const topVs: number[] = [];
+    let greenSum = 0;
+    let rSum = 0;
+    let gSum = 0;
+    let bSum = 0;
+    for (let k = run.start; k < run.end; k++) {
+      topVs.push(binTopV[k]);
+      greenSum += binGreenRatio[k];
+      rSum += binAvgR[k];
+      gSum += binAvgG[k];
+      bSum += binAvgB[k];
+    }
+
+    // Use robust median top-V (25th percentile for tapered plant crowns, median for boxy furniture)
+    topVs.sort((a, b) => a - b);
+    const avgGreen = greenSum / spanBins;
+    const repTopV =
+      avgGreen >= 0.18
+        ? topVs[Math.floor(topVs.length * 0.25)]
+        : topVs[Math.floor(topVs.length * 0.5)];
+    const avgR = rSum / spanBins;
+    const avgG = gSum / spanBins;
+    const avgB = bSum / spanBins;
+
+    const alongWallFrac = Number(
+      Math.max(0.08, Math.min(0.92, ((run.start + run.end) * 0.5) / numBins)).toFixed(3)
+    );
+    const rawWidthM = spanFrac * wallLengthM;
+    const rawHeightM = Math.max(
+      0.42,
+      Math.min(ceilingHeightM * 0.86, (0.96 - repTopV) * ceilingHeightM)
+    );
+
+    if (rawWidthM < 0.3) continue;
+
+    let type = 'cabinet';
+    let label = 'Cabinet / Unit';
+    let widthM = rawWidthM;
+    let depthM = 0.48;
+    let heightM = rawHeightM;
+    let variant: string | undefined;
+    let primaryColor = rgbToHex(avgR, avgG, avgB);
+    let secondaryColor = rgbToHex(avgR * 0.72, avgG * 0.72, avgB * 0.72);
+
+    if (avgGreen >= 0.18 && rawWidthM <= 1.25) {
+      type = 'plant';
+      label = rawHeightM >= 1.15 ? 'Tall Potted Plant' : 'Potted Plant';
+      variant = rawHeightM >= 1.15 ? 'tall-tree' : undefined;
+      widthM = Math.max(0.42, Math.min(0.82, rawWidthM));
+      depthM = Math.max(0.4, Math.min(0.68, widthM * 0.92));
+      heightM = Math.max(0.75, Math.min(ceilingHeightM * 0.82, rawHeightM));
+      primaryColor = rgbToHex(Math.min(avgR, 82), Math.max(avgG, 92), Math.min(avgB, 72));
+      secondaryColor = '#4b453e';
+    } else if (rawWidthM >= 1.15 && rawHeightM <= 1.28) {
+      type = 'sofa';
+      label = 'Sofa / Seating';
+      widthM = Math.min(2.6, rawWidthM);
+      depthM = 0.82;
+      heightM = Math.max(0.74, Math.min(0.98, rawHeightM));
+    } else if (rawWidthM >= 0.85 && rawHeightM >= 0.58 && rawHeightM <= 1.05) {
+      type = 'desk';
+      label = 'Desk / Console';
+      widthM = Math.min(2.0, rawWidthM);
+      depthM = 0.66;
+      heightM = Math.max(0.72, Math.min(0.84, rawHeightM));
+    } else if (rawHeightM >= 1.32) {
+      type = 'cabinet';
+      label = rawWidthM >= 1.0 ? 'Cabinet / Shelving' : 'Tall Cabinet';
+      widthM = Math.max(0.5, Math.min(1.85, rawWidthM));
+      depthM = 0.46;
+      heightM = Math.min(ceilingHeightM * 0.84, rawHeightM);
+    } else {
+      type = 'chair';
+      label = 'Chair / Accent';
+      widthM = Math.max(0.48, Math.min(0.85, rawWidthM));
+      depthM = 0.56;
+      heightM = Math.max(0.74, Math.min(1.02, rawHeightM));
+    }
+
+    results.push({
+      wallIndex,
+      type,
+      label,
+      alongWallFrac,
+      distanceFromWallM: Number((depthM * 0.52).toFixed(2)),
+      widthM: Number(widthM.toFixed(2)),
+      depthM: Number(depthM.toFixed(2)),
+      heightM: Number(heightM.toFixed(2)),
+      elevationM: 0,
+      facingOffsetDeg: 0,
+      primaryColor,
+      secondaryColor,
+      variant,
+      confidence: Number(Math.min(0.88, 0.64 + Math.min(0.24, spanFrac * 0.7)).toFixed(2)),
+    });
+  }
+
+  return results.slice(0, 4);
 }
 
 function loadImageElement(src: string): Promise<HTMLImageElement> {
@@ -1479,9 +1955,33 @@ export async function buildMultiWallRoomReplica(
         detectedCount: detectedObjects.length,
       };
     } else {
+      // Automatic Local Architectural CV fallback so 3D plants, sofas, desks & cabinets are still built
+      // accurately along every captured wall even when Gemini Vision is offline, unconfigured, or timed out!
+      const localRawObjects: RawDetectedWallObject[] = [];
+      const ceilingMFinal = finalCeilingHeightCm / 100;
+      for (const edge of finalLayoutEdges) {
+        if (!loadedBySlot[edge.id]) continue;
+        const wallRgba = warpedBySlot[edge.id];
+        const sw = edgeWidthPx.get(edge.id) ?? 640;
+        if (!wallRgba) continue;
+        const found = detectLocalWallObjects(
+          wallRgba,
+          sw,
+          wallOutH,
+          edge.wallIndex,
+          edge.lengthM,
+          ceilingMFinal
+        );
+        localRawObjects.push(...found);
+      }
+      detectedObjects = mapWallAnchoredObjectsToRoom(
+        localRawObjects,
+        finalLayoutEdges,
+        finalCeilingHeightCm
+      );
       aiObjectDetectionStatus = {
-        engine: 'none',
-        detectedCount: 0,
+        engine: 'local-cv',
+        detectedCount: detectedObjects.length,
         error: aiRes.error,
       };
     }

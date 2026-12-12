@@ -9,6 +9,7 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from 'react';
 import {
+  AlertTriangle,
   Crosshair,
   Maximize2,
   Minus,
@@ -21,10 +22,13 @@ import type {
   PoleContextMenuState,
   PoleInstance,
   PoleRigConfig,
+  RoomPoint2D,
   RoomReplicaScene,
+  RoomShapePresetId,
 } from '../types/pole';
 import {
   clampPolePosition,
+  evaluateRoomPoleClearance,
   getWallClearanceMarginM,
   isDarkLighting,
   POLE_FINISHES,
@@ -34,10 +38,22 @@ import {
   computeFloorPlanRect,
   computePoleWallDistances,
   floorPlanToWorld,
-  formatFloorArea,
   formatFloorPlanDim,
   worldToFloorPlan,
+  type FloorPlanRect,
 } from '../utils/floorPlan';
+import {
+  computePolygonAreaSqM,
+  getActiveRoomPolygon,
+  getPolygonEdges,
+  isDefaultRectangularRoom,
+  isPointInsidePolygon,
+  MAX_CUSTOM_WALLS,
+  MIN_CUSTOM_WALLS,
+  movePolygonEdge,
+  movePolygonVertex,
+  ROOM_SHAPE_PRESETS,
+} from '../utils/roomPolygon';
 import { soundFx } from '../utils/soundFx';
 
 interface FloorPlanViewProps {
@@ -52,6 +68,8 @@ interface FloorPlanViewProps {
   onCenterActivePole: () => void;
   onAddPole: () => void;
   onChangeLighting: (lighting: LightingPreset) => void;
+  onChangeRoomShape: (preset: RoomShapePresetId, wallCount: number) => void;
+  onUpdateRoomPolygon: (polygon: RoomPoint2D[], commitRecenter?: boolean) => void;
   onOpenContextMenu: (menu: PoleContextMenuState) => void;
   resetZoomSignal?: number;
 }
@@ -68,6 +86,8 @@ export function FloorPlanView({
   onCenterActivePole,
   onAddPole,
   onChangeLighting: _onChangeLighting,
+  onChangeRoomShape,
+  onUpdateRoomPolygon,
   onOpenContextMenu,
   resetZoomSignal = 0,
 }: FloorPlanViewProps) {
@@ -78,23 +98,40 @@ export function FloorPlanView({
   const [unit, setUnit] = useState<FloorPlanUnit>('m');
   const [draggingPoleId, setDraggingPoleId] = useState<string | null>(null);
   const [hoveredPoleId, setHoveredPoleId] = useState<string | null>(null);
+  const [draggingVertexIdx, setDraggingVertexIdx] = useState<number | null>(null);
+  const [hoveredVertexIdx, setHoveredVertexIdx] = useState<number | null>(null);
+  const [draggingEdgeIdx, setDraggingEdgeIdx] = useState<number | null>(null);
+  const [hoveredEdgeIdx, setHoveredEdgeIdx] = useState<number | null>(null);
   const [dragBoundaryHit, setDragBoundaryHit] = useState<{ wall: boolean; pole: boolean }>({
     wall: false,
     pole: false,
   });
 
+  // Freeze projection rect during active wall/vertex dragging so walls track the cursor 1:1 without auto-scale jitter
+  const dragFreezeRef = useRef<{
+    planRect: FloorPlanRect;
+    roomW: number;
+    roomD: number;
+    originPoly: RoomPoint2D[];
+    latestPoly: RoomPoint2D[];
+    startWorldX: number;
+    startWorldZ: number;
+  } | null>(null);
+
   useEffect(() => {
     if (resetZoomSignal > 0) setZoom(1);
   }, [resetZoomSignal]);
 
+  const isWallDragging = draggingVertexIdx !== null || draggingEdgeIdx !== null;
+
   useEffect(() => {
-    if (!draggingPoleId) return;
+    if (!draggingPoleId && !isWallDragging) return;
     const prevCursor = document.body.style.cursor;
     document.body.style.cursor = 'grabbing';
     return () => {
       document.body.style.cursor = prevCursor;
     };
-  }, [draggingPoleId]);
+  }, [draggingPoleId, isWallDragging]);
 
   useEffect(() => {
     const el = containerRef.current;
@@ -114,15 +151,15 @@ export function FloorPlanView({
   }, []);
 
   const isCompactViewport = viewportSize.width < 640;
-  const padX = isCompactViewport ? 44 : 112;
-  const padY = isCompactViewport ? 38 : 68;
-  const dockSafeBottom = isCompactViewport ? 420 : 196;
-  const mobileTopOffset = isCompactViewport ? 72 : 0;
+  const padX = isCompactViewport ? 36 : 112;
+  const padY = isCompactViewport ? 32 : 72;
+  const dockSafeBottom = isCompactViewport ? 372 : 204;
+  const mobileTopOffset = isCompactViewport ? 116 : 10;
 
-  const planRect = useMemo(() => {
+  const computedPlanRect = useMemo(() => {
     const raw = computeFloorPlanRect(
       viewportSize.width,
-      Math.max(210, viewportSize.height - dockSafeBottom),
+      Math.max(200, viewportSize.height - dockSafeBottom),
       config.roomWidthM,
       config.roomDepthM,
       zoom,
@@ -145,9 +182,67 @@ export function FloorPlanView({
     padY,
   ]);
 
+  const planRect =
+    isWallDragging && dragFreezeRef.current ? dragFreezeRef.current.planRect : computedPlanRect;
+  const projRoomW =
+    isWallDragging && dragFreezeRef.current ? dragFreezeRef.current.roomW : config.roomWidthM;
+  const projRoomD =
+    isWallDragging && dragFreezeRef.current ? dragFreezeRef.current.roomD : config.roomDepthM;
+
+  const isReplicaMode = config.environment === 'replica' && Boolean(roomReplica);
+
+  const activePolygon = useMemo<RoomPoint2D[]>(() => {
+    if (isReplicaMode) {
+      const verts = roomReplica?.fourWallRoom?.polygonVertices;
+      if (verts && verts.length >= 4) return verts;
+    }
+    return getActiveRoomPolygon(
+      config.roomWidthM,
+      config.roomDepthM,
+      config.roomPolygon,
+      config.roomWallCount ?? 4,
+      config.roomShapePreset ?? 'rect-4'
+    );
+  }, [
+    isReplicaMode,
+    roomReplica,
+    config.roomWidthM,
+    config.roomDepthM,
+    config.roomPolygon,
+    config.roomWallCount,
+    config.roomShapePreset,
+  ]);
+
+  const isStandardRect = useMemo(
+    () =>
+      !isReplicaMode &&
+      isDefaultRectangularRoom(config.roomWidthM, config.roomDepthM, activePolygon),
+    [isReplicaMode, config.roomWidthM, config.roomDepthM, activePolygon]
+  );
+
+  const polygonEdges = useMemo(() => getPolygonEdges(activePolygon), [activePolygon]);
+
+  const polygonAreaSqM = useMemo(
+    () => computePolygonAreaSqM(activePolygon),
+    [activePolygon]
+  );
+
+  const polygonScreenPts = useMemo(
+    () =>
+      activePolygon.map((v) =>
+        worldToFloorPlan(v.x, v.z, projRoomW, projRoomD, planRect)
+      ),
+    [activePolygon, projRoomW, projRoomD, planRect]
+  );
+
+  const polygonPointsAttr = useMemo(
+    () => polygonScreenPts.map((pt) => `${pt.sx.toFixed(1)},${pt.sy.toFixed(1)}`).join(' '),
+    [polygonScreenPts]
+  );
+
   const gridLines = useMemo(
-    () => computeFloorPlanGridLines(config.roomWidthM, config.roomDepthM, 0.5),
-    [config.roomWidthM, config.roomDepthM]
+    () => computeFloorPlanGridLines(projRoomW, projRoomD, 0.5),
+    [projRoomW, projRoomD]
   );
 
   const activePole = useMemo(
@@ -157,8 +252,39 @@ export function FloorPlanView({
 
   const wallMarginM = getWallClearanceMarginM(
     config.mount,
-    config.enforceMinClearance,
+    true,
     config.clearanceRadiusM
+  );
+
+  const obstacles = useMemo(
+    () => (isReplicaMode && roomReplica ? roomReplica.objects : []),
+    [isReplicaMode, roomReplica]
+  );
+
+  const clearanceEval = useMemo(
+    () =>
+      evaluateRoomPoleClearance(
+        poles,
+        config.roomWidthM,
+        config.roomDepthM,
+        config.clearanceRadiusM,
+        isReplicaMode ? undefined : activePolygon,
+        obstacles
+      ),
+    [
+      poles,
+      config.roomWidthM,
+      config.roomDepthM,
+      config.clearanceRadiusM,
+      isReplicaMode,
+      activePolygon,
+      obstacles,
+    ]
+  );
+
+  const violatedSet = useMemo(
+    () => new Set(clearanceEval.violatedPoleIds),
+    [clearanceEval.violatedPoleIds]
   );
 
   const activeDistances = useMemo(
@@ -171,7 +297,6 @@ export function FloorPlanView({
   const isSunset = config.lighting === 'sunset-flow';
   const isPulse = config.lighting === 'cyber-pulse';
 
-  // Theme-adaptive architectural blueprint palette
   const accentHex = isNeon
     ? '#818cf8'
     : isSunset
@@ -228,29 +353,42 @@ export function FloorPlanView({
           : '#f4f3ef';
 
   const surfaceToolbarClass = isNeon
-    ? 'bg-[#12101f]/74 border-violet-300/20 text-zinc-100 backdrop-blur-xl backdrop-saturate-150 shadow-[0_8px_28px_rgba(0,0,0,0.42)]'
+    ? 'bg-[#12101f]/78 border-violet-300/20 text-zinc-100 backdrop-blur-xl backdrop-saturate-150 shadow-[0_8px_28px_rgba(0,0,0,0.42)]'
     : isSunset
-      ? 'bg-[#1f1218]/74 border-rose-300/22 text-rose-50 backdrop-blur-xl backdrop-saturate-150 shadow-[0_8px_28px_rgba(0,0,0,0.42)]'
+      ? 'bg-[#1f1218]/78 border-rose-300/22 text-rose-50 backdrop-blur-xl backdrop-saturate-150 shadow-[0_8px_28px_rgba(0,0,0,0.42)]'
       : isPulse
-        ? 'bg-[#0d181e]/74 border-emerald-300/22 text-emerald-50 backdrop-blur-xl backdrop-saturate-150 shadow-[0_8px_28px_rgba(0,0,0,0.42)]'
+        ? 'bg-[#0d181e]/78 border-emerald-300/22 text-emerald-50 backdrop-blur-xl backdrop-saturate-150 shadow-[0_8px_28px_rgba(0,0,0,0.42)]'
         : isDark
-          ? 'bg-[#171412]/76 border-amber-300/20 text-stone-100 backdrop-blur-xl backdrop-saturate-150 shadow-[0_8px_28px_rgba(0,0,0,0.42)]'
-          : 'bg-white/76 border-violet-900/12 text-stone-900 backdrop-blur-xl backdrop-saturate-150 shadow-[0_8px_24px_rgba(30,20,55,0.08)]';
+          ? 'bg-[#171412]/80 border-amber-300/20 text-stone-100 backdrop-blur-xl backdrop-saturate-150 shadow-[0_8px_28px_rgba(0,0,0,0.42)]'
+          : 'bg-white/82 border-violet-900/12 text-stone-900 backdrop-blur-xl backdrop-saturate-150 shadow-[0_8px_24px_rgba(30,20,55,0.08)]';
 
   const toolBtnHover = isDark ? 'hover:bg-white/10' : 'hover:bg-stone-200/80';
+  const shapeBtnActive = isDark
+    ? 'bg-violet-500/45 text-white border-violet-300/60'
+    : 'bg-violet-700 text-white border-violet-700';
+
+  const clientToWorld = useCallback(
+    (clientX: number, clientY: number, rect: FloorPlanRect, rW: number, rD: number) => {
+      const svg = svgRef.current;
+      if (!svg) return null;
+      const svgRect = svg.getBoundingClientRect();
+      return floorPlanToWorld(
+        clientX - svgRect.left,
+        clientY - svgRect.top,
+        rW,
+        rD,
+        rect
+      );
+    },
+    []
+  );
 
   const movePoleToClientPoint = useCallback(
     (poleId: string, clientX: number, clientY: number) => {
-      const svg = svgRef.current;
-      if (!svg) return;
-      const svgRect = svg.getBoundingClientRect();
-      const sx = clientX - svgRect.left;
-      const sy = clientY - svgRect.top;
+      const raw = clientToWorld(clientX, clientY, planRect, projRoomW, projRoomD);
+      if (!raw) return;
 
-      const raw = floorPlanToWorld(sx, sy, config.roomWidthM, config.roomDepthM, planRect);
       const others = poles.filter((p) => p.id !== poleId);
-      const obstacles =
-        config.environment === 'replica' && roomReplica ? roomReplica.objects : [];
       const clamped = clampPolePosition(
         raw.x,
         raw.z,
@@ -258,9 +396,10 @@ export function FloorPlanView({
         config.roomDepthM,
         config.mount,
         others,
-        config.enforceMinClearance,
+        true,
         config.clearanceRadiusM,
-        obstacles
+        obstacles,
+        isReplicaMode ? undefined : activePolygon
       );
 
       setDragBoundaryHit({
@@ -270,15 +409,18 @@ export function FloorPlanView({
       onMovePole(poleId, clamped.x, clamped.z, clamped);
     },
     [
+      clientToWorld,
+      planRect,
+      projRoomW,
+      projRoomD,
+      poles,
       config.roomWidthM,
       config.roomDepthM,
       config.mount,
-      config.enforceMinClearance,
       config.clearanceRadiusM,
-      config.environment,
-      roomReplica,
-      planRect,
-      poles,
+      obstacles,
+      isReplicaMode,
+      activePolygon,
       onMovePole,
     ]
   );
@@ -294,45 +436,6 @@ export function FloorPlanView({
     setDraggingPoleId(poleId);
     setDragBoundaryHit({ wall: false, pole: false });
     soundFx.playDetent();
-  };
-
-  const handlePoleContextMenu = (
-    e: ReactMouseEvent<SVGGElement>,
-    poleId: string
-  ) => {
-    e.preventDefault();
-    e.stopPropagation();
-    onSelectPole(poleId);
-    onOpenContextMenu({
-      screenX: e.clientX,
-      screenY: e.clientY,
-      source: 'floor-plan',
-      poleId,
-    });
-  };
-
-  const handleCanvasContextMenu = (e: ReactMouseEvent<SVGSVGElement>) => {
-    e.preventDefault();
-    const svg = svgRef.current;
-    if (!svg) return;
-    const svgRect = svg.getBoundingClientRect();
-    const sx = e.clientX - svgRect.left;
-    const sy = e.clientY - svgRect.top;
-    const world = floorPlanToWorld(sx, sy, config.roomWidthM, config.roomDepthM, planRect);
-    const insideRoom =
-      sx >= planRect.x &&
-      sx <= planRect.x + planRect.width &&
-      sy >= planRect.y &&
-      sy <= planRect.y + planRect.height;
-
-    onOpenContextMenu({
-      screenX: e.clientX,
-      screenY: e.clientY,
-      source: 'floor-plan',
-      poleId: null,
-      worldX: insideRoom ? Number(world.x.toFixed(3)) : undefined,
-      worldZ: insideRoom ? Number(world.z.toFixed(3)) : undefined,
-    });
   };
 
   const handlePolePointerMove = (
@@ -357,6 +460,178 @@ export function FloorPlanView({
     setDragBoundaryHit({ wall: false, pole: false });
   };
 
+  // Interactive Wall Edge Dragging (stretch/pull any wall outward or inward)
+  const handleEdgePointerDown = (
+    e: ReactPointerEvent<SVGLineElement>,
+    edgeIdx: number
+  ) => {
+    if (isReplicaMode || e.button !== 0) return;
+    e.stopPropagation();
+    const startWorld = clientToWorld(
+      e.clientX,
+      e.clientY,
+      computedPlanRect,
+      config.roomWidthM,
+      config.roomDepthM
+    );
+    if (!startWorld) return;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    dragFreezeRef.current = {
+      planRect: computedPlanRect,
+      roomW: config.roomWidthM,
+      roomD: config.roomDepthM,
+      originPoly: activePolygon.map((p) => ({ ...p })),
+      latestPoly: activePolygon.map((p) => ({ ...p })),
+      startWorldX: startWorld.x,
+      startWorldZ: startWorld.z,
+    };
+    setDraggingEdgeIdx(edgeIdx);
+    soundFx.playDetent();
+  };
+
+  const handleEdgePointerMove = (
+    e: ReactPointerEvent<SVGLineElement>,
+    edgeIdx: number
+  ) => {
+    if (draggingEdgeIdx !== edgeIdx || !dragFreezeRef.current) return;
+    e.stopPropagation();
+    const freeze = dragFreezeRef.current;
+    const curWorld = clientToWorld(
+      e.clientX,
+      e.clientY,
+      freeze.planRect,
+      freeze.roomW,
+      freeze.roomD
+    );
+    if (!curWorld) return;
+    const dx = curWorld.x - freeze.startWorldX;
+    const dz = curWorld.z - freeze.startWorldZ;
+    const nextPoly = movePolygonEdge(freeze.originPoly, edgeIdx, dx, dz);
+    if (!nextPoly) return;
+    freeze.latestPoly = nextPoly;
+    onUpdateRoomPolygon(nextPoly, false);
+  };
+
+  const handleEdgePointerUp = (
+    e: ReactPointerEvent<SVGLineElement>,
+    edgeIdx: number
+  ) => {
+    if (draggingEdgeIdx !== edgeIdx) return;
+    e.stopPropagation();
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    const finalPoly = dragFreezeRef.current?.latestPoly;
+    dragFreezeRef.current = null;
+    setDraggingEdgeIdx(null);
+    if (finalPoly) {
+      onUpdateRoomPolygon(finalPoly, true);
+    }
+  };
+
+  // Interactive Corner Vertex Dragging (reshape room corners freely)
+  const handleVertexPointerDown = (
+    e: ReactPointerEvent<SVGGElement>,
+    vertexIdx: number
+  ) => {
+    if (isReplicaMode || e.button !== 0) return;
+    e.stopPropagation();
+    const startWorld = clientToWorld(
+      e.clientX,
+      e.clientY,
+      computedPlanRect,
+      config.roomWidthM,
+      config.roomDepthM
+    );
+    if (!startWorld) return;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    dragFreezeRef.current = {
+      planRect: computedPlanRect,
+      roomW: config.roomWidthM,
+      roomD: config.roomDepthM,
+      originPoly: activePolygon.map((p) => ({ ...p })),
+      latestPoly: activePolygon.map((p) => ({ ...p })),
+      startWorldX: startWorld.x,
+      startWorldZ: startWorld.z,
+    };
+    setDraggingVertexIdx(vertexIdx);
+    soundFx.playDetent();
+  };
+
+  const handleVertexPointerMove = (
+    e: ReactPointerEvent<SVGGElement>,
+    vertexIdx: number
+  ) => {
+    if (draggingVertexIdx !== vertexIdx || !dragFreezeRef.current) return;
+    e.stopPropagation();
+    const freeze = dragFreezeRef.current;
+    const curWorld = clientToWorld(
+      e.clientX,
+      e.clientY,
+      freeze.planRect,
+      freeze.roomW,
+      freeze.roomD
+    );
+    if (!curWorld) return;
+    const nextPoly = movePolygonVertex(
+      freeze.originPoly,
+      vertexIdx,
+      curWorld.x,
+      curWorld.z
+    );
+    if (!nextPoly) return;
+    freeze.latestPoly = nextPoly;
+    onUpdateRoomPolygon(nextPoly, false);
+  };
+
+  const handleVertexPointerUp = (
+    e: ReactPointerEvent<SVGGElement>,
+    vertexIdx: number
+  ) => {
+    if (draggingVertexIdx !== vertexIdx) return;
+    e.stopPropagation();
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    const finalPoly = dragFreezeRef.current?.latestPoly;
+    dragFreezeRef.current = null;
+    setDraggingVertexIdx(null);
+    if (finalPoly) {
+      onUpdateRoomPolygon(finalPoly, true);
+    }
+  };
+
+  const handlePoleContextMenu = (
+    e: ReactMouseEvent<SVGGElement>,
+    poleId: string
+  ) => {
+    e.preventDefault();
+    e.stopPropagation();
+    onSelectPole(poleId);
+    onOpenContextMenu({
+      screenX: e.clientX,
+      screenY: e.clientY,
+      source: 'floor-plan',
+      poleId,
+    });
+  };
+
+  const handleCanvasContextMenu = (e: ReactMouseEvent<SVGSVGElement>) => {
+    e.preventDefault();
+    const world = clientToWorld(e.clientX, e.clientY, planRect, projRoomW, projRoomD);
+    if (!world) return;
+    const insideRoom = isPointInsidePolygon(world.x, world.z, activePolygon);
+
+    onOpenContextMenu({
+      screenX: e.clientX,
+      screenY: e.clientY,
+      source: 'floor-plan',
+      poleId: null,
+      worldX: insideRoom ? Number(world.x.toFixed(3)) : undefined,
+      worldZ: insideRoom ? Number(world.z.toFixed(3)) : undefined,
+    });
+  };
+
   const handlePoleKeyDown = (e: ReactKeyboardEvent<SVGGElement>, pole: PoleInstance) => {
     const step = e.shiftKey ? 0.25 : 0.1;
     let dx = 0;
@@ -370,8 +645,6 @@ export function FloorPlanView({
     e.preventDefault();
     onSelectPole(pole.id);
     const others = poles.filter((p) => p.id !== pole.id);
-    const obstacles =
-      config.environment === 'replica' && roomReplica ? roomReplica.objects : [];
     const clamped = clampPolePosition(
       pole.x + dx,
       pole.z + dz,
@@ -379,14 +652,15 @@ export function FloorPlanView({
       config.roomDepthM,
       config.mount,
       others,
-      config.enforceMinClearance,
+      true,
       config.clearanceRadiusM,
-      obstacles
+      obstacles,
+      isReplicaMode ? undefined : activePolygon
     );
     onMovePole(pole.id, clamped.x, clamped.z, clamped);
   };
 
-  // Safe inner placement rectangle (inset by wallMarginM from all 4 walls)
+  // Safe inner placement rectangle (for standard rectangular rooms)
   const safeInsetPx = Math.min(
     planRect.width / 2,
     planRect.height / 2,
@@ -397,40 +671,35 @@ export function FloorPlanView({
   const safeBoxW = Math.max(0, planRect.width - safeInsetPx * 2);
   const safeBoxH = Math.max(0, planRect.height - safeInsetPx * 2);
 
-  // Active pole projected point
   const activePt = worldToFloorPlan(
     activePole.x,
     activePole.z,
-    config.roomWidthM,
-    config.roomDepthM,
+    projRoomW,
+    projRoomD,
     planRect
   );
 
-  // Radial clearance vector angle (down-right at ~34 deg, matching reference screenshot)
+  const activePoleViolated = violatedSet.has(activePole.id);
   const clearanceRadiusPx = wallMarginM * planRect.pxPerMeter;
   const vectorAngleRad = (34 * Math.PI) / 180;
   const vectorEndX = activePt.sx + Math.cos(vectorAngleRad) * clearanceRadiusPx;
   const vectorEndY = activePt.sy + Math.sin(vectorAngleRad) * clearanceRadiusPx;
 
   const visibleReplicaObjects = useMemo(() => {
-    if (config.environment !== 'replica' || !roomReplica) return [];
+    if (!isReplicaMode || !roomReplica) return [];
     if (roomReplica.fourWallRoom) {
       return showInferredObjects ? roomReplica.objects : [];
     }
     return roomReplica.objects.filter((obj) => showInferredObjects || !obj.inferred);
-  }, [config.environment, roomReplica, showInferredObjects]);
+  }, [isReplicaMode, roomReplica, showInferredObjects]);
 
-  const polygonOutlinePoints = useMemo(() => {
-    const verts =
-      config.environment === 'replica' ? roomReplica?.fourWallRoom?.polygonVertices : undefined;
-    if (!verts || verts.length < 5) return null;
-    return verts
-      .map((v) => {
-        const pt = worldToFloorPlan(v.x, v.z, config.roomWidthM, config.roomDepthM, planRect);
-        return `${pt.sx.toFixed(1)},${pt.sy.toFixed(1)}`;
-      })
-      .join(' ');
-  }, [config.environment, config.roomWidthM, config.roomDepthM, planRect, roomReplica]);
+  const areaLabel =
+    unit === 'ft'
+      ? `${Math.round(polygonAreaSqM * 10.7639)} sq ft`
+      : `${polygonAreaSqM.toFixed(1)} m²`;
+
+  const currentWallCount = config.roomWallCount ?? activePolygon.length;
+  const showPerWallLengths = !isStandardRect || isWallDragging;
 
   return (
     <div
@@ -446,10 +715,14 @@ export function FloorPlanView({
         viewBox={`0 0 ${viewportSize.width} ${viewportSize.height}`}
         onContextMenu={handleCanvasContextMenu}
         className={`w-full h-full block touch-none ${
-          draggingPoleId ? 'cursor-grabbing' : hoveredPoleId ? 'cursor-grab' : 'cursor-default'
+          draggingPoleId || isWallDragging
+            ? 'cursor-grabbing'
+            : hoveredPoleId || hoveredVertexIdx !== null || hoveredEdgeIdx !== null
+              ? 'cursor-grab'
+              : 'cursor-default'
         }`}
         role="img"
-        aria-label={`Interactive 2D floor plan of ${formatFloorPlanDim(config.roomWidthM, unit)} by ${formatFloorPlanDim(config.roomDepthM, unit)} room with ${poles.length} draggable pole${poles.length > 1 ? 's' : ''}`}
+        aria-label={`Interactive 2D floor plan of ${currentWallCount}-wall room (${formatFloorPlanDim(config.roomWidthM, unit)} by ${formatFloorPlanDim(config.roomDepthM, unit)}) with ${poles.length} draggable pole${poles.length > 1 ? 's' : ''}`}
       >
         <defs>
           <marker
@@ -461,40 +734,24 @@ export function FloorPlanView({
             markerHeight="7"
             orient="auto-start-reverse"
           >
-            <path d="M 0 1 L 10 5 L 0 9 z" fill={isDark ? '#e4e4e7' : '#262626'} />
+            <path
+              d="M 0 1 L 10 5 L 0 9 z"
+              fill={activePoleViolated ? '#ef4444' : isDark ? '#e4e4e7' : '#262626'}
+            />
           </marker>
           <clipPath id="room-interior-clip">
-            {polygonOutlinePoints ? (
-              <polygon points={polygonOutlinePoints} />
-            ) : (
-              <rect
-                x={planRect.x}
-                y={planRect.y}
-                width={planRect.width}
-                height={planRect.height}
-              />
-            )}
+            <polygon points={polygonPointsAttr} />
           </clipPath>
         </defs>
 
         {/* Room Interior Fill */}
-        {polygonOutlinePoints ? (
-          <polygon
-            points={polygonOutlinePoints}
-            fill={floorFill}
-            data-testid="floor-plan-polygon-fill"
-          />
-        ) : (
-          <rect
-            x={planRect.x}
-            y={planRect.y}
-            width={planRect.width}
-            height={planRect.height}
-            fill={floorFill}
-          />
-        )}
+        <polygon
+          points={polygonPointsAttr}
+          fill={floorFill}
+          data-testid="floor-plan-polygon-fill"
+        />
 
-        {/* Room Interior Architectural Grid + Optional Replica Objects (Clipped to Room) */}
+        {/* Room Interior Architectural Grid + Optional Replica Objects (Clipped to Room Polygon) */}
         <g clipPath="url(#room-interior-clip)">
           {/* Vertical grid lines */}
           {gridLines.verticals.map((line) => {
@@ -503,9 +760,9 @@ export function FloorPlanView({
               <line
                 key={`gv-${line.offsetM}`}
                 x1={xPos}
-                y1={planRect.y}
+                y1={planRect.y - 400}
                 x2={xPos}
-                y2={planRect.y + planRect.height}
+                y2={planRect.y + planRect.height + 400}
                 stroke={line.isMajor ? majorGridStroke : minorGridStroke}
                 strokeWidth={line.isMajor ? 1.1 : 0.75}
               />
@@ -518,9 +775,9 @@ export function FloorPlanView({
             return (
               <line
                 key={`gh-${line.offsetM}`}
-                x1={planRect.x}
+                x1={planRect.x - 400}
                 y1={yPos}
-                x2={planRect.x + planRect.width}
+                x2={planRect.x + planRect.width + 400}
                 y2={yPos}
                 stroke={line.isMajor ? majorGridStroke : minorGridStroke}
                 strokeWidth={line.isMajor ? 1.1 : 0.75}
@@ -528,15 +785,9 @@ export function FloorPlanView({
             );
           })}
 
-          {/* Scanned Room Replica Furniture Footprints (when My Room is active) */}
+          {/* Scanned Room Replica Furniture Footprints */}
           {visibleReplicaObjects.map((obj) => {
-            const pt = worldToFloorPlan(
-              obj.x,
-              obj.z,
-              config.roomWidthM,
-              config.roomDepthM,
-              planRect
-            );
+            const pt = worldToFloorPlan(obj.x, obj.z, projRoomW, projRoomD, planRect);
             const wPx = Math.max(12, obj.widthM * planRect.pxPerMeter);
             const hPx = Math.max(12, obj.depthM * planRect.pxPerMeter);
             return (
@@ -572,132 +823,54 @@ export function FloorPlanView({
             );
           })}
 
-          {/* Safe Placement Inner Zone Boundary (visible during drag or when clearance ring enabled) */}
-          {(draggingPoleId !== null || config.showClearanceRing) && safeBoxW > 2 && safeBoxH > 2 && (
-            <rect
-              x={safeBoxX}
-              y={safeBoxY}
-              width={safeBoxW}
-              height={safeBoxH}
-              fill="none"
-              stroke={
-                dragBoundaryHit.wall
-                  ? '#f59e0b'
-                  : isDark
-                    ? 'rgba(255,255,255,0.14)'
-                    : 'rgba(68,64,60,0.18)'
-              }
-              strokeWidth={dragBoundaryHit.wall ? 1.8 : 1}
-              strokeDasharray="5 5"
-            />
-          )}
+          {/* Safe Placement Inner Zone Boundary (standard rect rooms) */}
+          {isStandardRect &&
+            (draggingPoleId !== null || config.showClearanceRing) &&
+            safeBoxW > 2 &&
+            safeBoxH > 2 && (
+              <rect
+                x={safeBoxX}
+                y={safeBoxY}
+                width={safeBoxW}
+                height={safeBoxH}
+                fill="none"
+                stroke={
+                  dragBoundaryHit.wall
+                    ? '#f59e0b'
+                    : isDark
+                      ? 'rgba(255,255,255,0.14)'
+                      : 'rgba(68,64,60,0.18)'
+                }
+                strokeWidth={dragBoundaryHit.wall ? 1.8 : 1}
+                strokeDasharray="5 5"
+              />
+            )}
 
-          {/* Active Pole Crosshair Alignment Guides (wall-to-wall dashed lines like reference) */}
+          {/* Active Pole Crosshair Alignment Guides */}
           <line
             x1={activePt.sx}
-            y1={planRect.y}
+            y1={planRect.y - 200}
             x2={activePt.sx}
-            y2={planRect.y + planRect.height}
-            stroke={accentHex}
+            y2={planRect.y + planRect.height + 200}
+            stroke={activePoleViolated ? '#ef4444' : accentHex}
             strokeOpacity={0.35}
             strokeWidth={1.3}
             strokeDasharray="5 5"
           />
           <line
-            x1={planRect.x}
+            x1={planRect.x - 200}
             y1={activePt.sy}
-            x2={planRect.x + planRect.width}
+            x2={planRect.x + planRect.width + 200}
             y2={activePt.sy}
-            stroke={accentHex}
+            stroke={activePoleViolated ? '#ef4444' : accentHex}
             strokeOpacity={0.35}
             strokeWidth={1.3}
             strokeDasharray="5 5"
           />
 
-          {/* Clearance Zones for all poles */}
-          {poles.map((pole) => {
-            const pt = worldToFloorPlan(
-              pole.x,
-              pole.z,
-              config.roomWidthM,
-              config.roomDepthM,
-              planRect
-            );
-            const isActive = pole.id === activePole.id;
-            const showRing = config.showClearanceRing || isActive || draggingPoleId === pole.id;
-            if (!showRing) return null;
-            return (
-              <circle
-                key={`ring-${pole.id}`}
-                cx={pt.sx}
-                cy={pt.sy}
-                r={clearanceRadiusPx}
-                fill={isActive ? accentSoftFill : 'transparent'}
-                stroke={
-                  dragBoundaryHit.pole && isActive
-                    ? '#f59e0b'
-                    : isActive
-                      ? accentHex
-                      : isDark
-                        ? 'rgba(255,255,255,0.22)'
-                        : 'rgba(68,64,60,0.25)'
-                }
-                strokeOpacity={isActive ? 0.55 : 0.7}
-                strokeWidth={isActive ? 1.5 : 1.1}
-                strokeDasharray="6 5"
-              />
-            );
-          })}
-
-          {/* Signature Radial Dashed Clearance Vector Arrow on Active Pole (matching reference) */}
-          {clearanceRadiusPx > 28 && (
-            <g pointerEvents="none">
-              <line
-                x1={activePt.sx + Math.cos(vectorAngleRad) * 14}
-                y1={activePt.sy + Math.sin(vectorAngleRad) * 14}
-                x2={vectorEndX}
-                y2={vectorEndY}
-                stroke={accentHex}
-                strokeOpacity={0.62}
-                strokeWidth={3.2}
-                strokeDasharray="4 4"
-                markerEnd="url(#clearance-arrowhead)"
-              />
-              {/* Clearance Radius Label mid-way along the radial vector */}
-              <g
-                transform={`translate(${activePt.sx + Math.cos(vectorAngleRad) * (clearanceRadiusPx * 0.54) + 18}, ${
-                  activePt.sy + Math.sin(vectorAngleRad) * (clearanceRadiusPx * 0.54) - 8
-                })`}
-              >
-                <rect
-                  x={-26}
-                  y={-9}
-                  width={52}
-                  height={17}
-                  rx={4}
-                  fill={isDark ? 'rgba(14,16,24,0.88)' : 'rgba(250,249,246,0.92)'}
-                  stroke={isDark ? 'rgba(255,255,255,0.12)' : 'rgba(68,64,60,0.16)'}
-                  strokeWidth={0.8}
-                />
-                <text
-                  x={0}
-                  y={3}
-                  textAnchor="middle"
-                  fontSize={9.5}
-                  fontWeight={600}
-                  fontFamily="var(--font-mono)"
-                  fill={dimTextColor}
-                >
-                  r {formatFloorPlanDim(wallMarginM, unit)}
-                </text>
-              </g>
-            </g>
-          )}
-
-          {/* Live Wall Clearance Distance Tags on Active Pole Crosshairs */}
-          {planRect.width > 200 && planRect.height > 200 && (
+          {/* Live Wall Clearance Distance Tags on Standard Rectangular Crosshairs */}
+          {isStandardRect && planRect.width > 200 && planRect.height > 200 && (
             <g pointerEvents="none" fontFamily="var(--font-mono)" fontSize={9.5} fontWeight={600}>
-              {/* Left distance */}
               {activePt.sx - planRect.x > 64 && (
                 <text
                   x={(planRect.x + activePt.sx) / 2}
@@ -708,7 +881,6 @@ export function FloorPlanView({
                   {formatFloorPlanDim(activeDistances.leftM, unit)}
                 </text>
               )}
-              {/* Right distance */}
               {planRect.x + planRect.width - activePt.sx > 64 && (
                 <text
                   x={(activePt.sx + planRect.x + planRect.width) / 2}
@@ -719,7 +891,6 @@ export function FloorPlanView({
                   {formatFloorPlanDim(activeDistances.rightM, unit)}
                 </text>
               )}
-              {/* Top distance */}
               {activePt.sy - planRect.y > 46 && (
                 <text
                   x={activePt.sx + 7}
@@ -730,7 +901,6 @@ export function FloorPlanView({
                   {formatFloorPlanDim(activeDistances.topM, unit)}
                 </text>
               )}
-              {/* Bottom distance */}
               {planRect.y + planRect.height - activePt.sy > 46 && (
                 <text
                   x={activePt.sx + 7}
@@ -745,30 +915,116 @@ export function FloorPlanView({
           )}
         </g>
 
-        {/* Architectural Outer Room Walls (Thick crisp walls — supports 4-wall rect or 5..8 wall polygon) */}
-        {polygonOutlinePoints ? (
-          <polygon
-            points={polygonOutlinePoints}
-            fill="none"
-            stroke={wallStroke}
-            strokeWidth={4.5}
-            strokeLinejoin="round"
-            data-testid="floor-plan-polygon-walls"
-          />
-        ) : (
-          <rect
-            x={planRect.x}
-            y={planRect.y}
-            width={planRect.width}
-            height={planRect.height}
-            fill="none"
-            stroke={wallStroke}
-            strokeWidth={4.5}
-          />
+        {/* Clearance Circles for All Poles (unclipped so RED violation overflow past walls is unmistakably visible!) */}
+        {poles.map((pole) => {
+          const pt = worldToFloorPlan(pole.x, pole.z, projRoomW, projRoomD, planRect);
+          const isActive = pole.id === activePole.id;
+          const isViolated = violatedSet.has(pole.id);
+          const showRing =
+            config.showClearanceRing || isActive || draggingPoleId === pole.id || isViolated;
+          if (!showRing) return null;
+          return (
+            <circle
+              key={`ring-${pole.id}`}
+              cx={pt.sx}
+              cy={pt.sy}
+              r={clearanceRadiusPx}
+              data-testid={`floor-plan-ring-${pole.id}`}
+              data-violation={isViolated ? 'true' : 'false'}
+              fill={
+                isViolated
+                  ? 'rgba(239, 68, 68, 0.14)'
+                  : isActive
+                    ? accentSoftFill
+                    : 'transparent'
+              }
+              stroke={
+                isViolated
+                  ? '#ef4444'
+                  : dragBoundaryHit.pole && isActive
+                    ? '#f59e0b'
+                    : isActive
+                      ? accentHex
+                      : isDark
+                        ? 'rgba(255,255,255,0.22)'
+                        : 'rgba(68,64,60,0.25)'
+              }
+              strokeOpacity={isViolated ? 0.92 : isActive ? 0.55 : 0.7}
+              strokeWidth={isViolated ? 2.1 : isActive ? 1.5 : 1.1}
+              strokeDasharray="6 5"
+              pointerEvents="none"
+            />
+          );
+        })}
+
+        {/* Signature Radial Dashed Clearance Vector Arrow on Active Pole */}
+        {clearanceRadiusPx > 28 && (
+          <g pointerEvents="none">
+            <line
+              x1={activePt.sx + Math.cos(vectorAngleRad) * 14}
+              y1={activePt.sy + Math.sin(vectorAngleRad) * 14}
+              x2={vectorEndX}
+              y2={vectorEndY}
+              stroke={activePoleViolated ? '#ef4444' : accentHex}
+              strokeOpacity={activePoleViolated ? 0.85 : 0.62}
+              strokeWidth={3.2}
+              strokeDasharray="4 4"
+              markerEnd="url(#clearance-arrowhead)"
+            />
+            <g
+              transform={`translate(${activePt.sx + Math.cos(vectorAngleRad) * (clearanceRadiusPx * 0.54) + 18}, ${
+                activePt.sy + Math.sin(vectorAngleRad) * (clearanceRadiusPx * 0.54) - 8
+              })`}
+            >
+              <rect
+                x={-26}
+                y={-9}
+                width={52}
+                height={17}
+                rx={4}
+                fill={
+                  activePoleViolated
+                    ? 'rgba(239, 68, 68, 0.94)'
+                    : isDark
+                      ? 'rgba(14,16,24,0.88)'
+                      : 'rgba(250,249,246,0.92)'
+                }
+                stroke={
+                  activePoleViolated
+                    ? '#fca5a5'
+                    : isDark
+                      ? 'rgba(255,255,255,0.12)'
+                      : 'rgba(68,64,60,0.16)'
+                }
+                strokeWidth={0.8}
+              />
+              <text
+                x={0}
+                y={3}
+                textAnchor="middle"
+                fontSize={9.5}
+                fontWeight={600}
+                fontFamily="var(--font-mono)"
+                fill={activePoleViolated ? '#ffffff' : dimTextColor}
+              >
+                r {formatFloorPlanDim(wallMarginM, unit)}
+              </text>
+            </g>
+          </g>
         )}
 
-        {/* Studio Architectural Wall Markers: Back Mirror Wall (Top) & Accent Slat Wall (Left) */}
-        {config.environment === 'studio' && (
+        {/* Architectural Outer Room Walls (4–10 Walls) */}
+        <polygon
+          points={polygonPointsAttr}
+          fill="none"
+          stroke={wallStroke}
+          strokeWidth={4.5}
+          strokeLinejoin="round"
+          data-testid="floor-plan-polygon-walls"
+        />
+
+        {/* Studio Architectural Wall Markers (for standard 4-wall Studio) */}
+        {config.environment === 'studio' && isStandardRect && (
           <>
             <line
               x1={planRect.x + planRect.width * 0.14}
@@ -778,6 +1034,7 @@ export function FloorPlanView({
               stroke={isDark ? '#38bdf8' : '#0284c7'}
               strokeOpacity={0.75}
               strokeWidth={2.5}
+              pointerEvents="none"
             />
             <text
               x={planRect.x + planRect.width / 2}
@@ -787,6 +1044,7 @@ export function FloorPlanView({
               fontWeight={600}
               fill={isDark ? '#7dd3fc' : '#0369a1'}
               opacity={0.85}
+              pointerEvents="none"
             >
               Mirror Wall
             </text>
@@ -799,115 +1057,234 @@ export function FloorPlanView({
               stroke={isDark ? '#d97706' : '#92400e'}
               strokeOpacity={0.75}
               strokeWidth={2.5}
+              pointerEvents="none"
             />
           </>
         )}
 
-        {/* Top External Architectural Dimension Line (Room Width) */}
-        <g pointerEvents="none">
-          <line
-            x1={planRect.x}
-            y1={planRect.y - 24}
-            x2={planRect.x + planRect.width}
-            y2={planRect.y - 24}
-            stroke={dimLineColor}
-            strokeWidth={1.1}
-          />
-          <line
-            x1={planRect.x}
-            y1={planRect.y - 29}
-            x2={planRect.x}
-            y2={planRect.y - 19}
-            stroke={dimLineColor}
-            strokeWidth={1.1}
-          />
-          <line
-            x1={planRect.x + planRect.width}
-            y1={planRect.y - 29}
-            x2={planRect.x + planRect.width}
-            y2={planRect.y - 19}
-            stroke={dimLineColor}
-            strokeWidth={1.1}
-          />
-          <rect
-            x={planRect.x + planRect.width / 2 - 36}
-            y={planRect.y - 34}
-            width={72}
-            height={20}
-            rx={4}
-            fill={labelBgFill}
-          />
-          <text
-            x={planRect.x + planRect.width / 2}
-            y={planRect.y - 20}
-            textAnchor="middle"
-            fontSize={12}
-            fontWeight={700}
-            fontFamily="var(--font-mono)"
-            fill={dimTextColor}
-          >
-            {formatFloorPlanDim(config.roomWidthM, unit)}
-          </text>
-        </g>
+        {/* Interactive Wall Edge Drag/Stretch Handles (non-replica rooms) */}
+        {!isReplicaMode &&
+          polygonEdges.map((edge, idx) => {
+            const pA = polygonScreenPts[idx];
+            const pB = polygonScreenPts[(idx + 1) % polygonScreenPts.length];
+            if (!pA || !pB) return null;
+            const isActiveEdge = draggingEdgeIdx === idx || hoveredEdgeIdx === idx;
+            const midX = (pA.sx + pB.sx) / 2;
+            const midY = (pA.sy + pB.sy) / 2;
+            const outOffset = 17;
+            const labelX = midX + edge.outwardNormalX * outOffset;
+            const labelY = midY + edge.outwardNormalZ * outOffset;
 
-        {/* Left External Architectural Dimension Line (Room Depth) */}
-        <g pointerEvents="none">
-          <line
-            x1={planRect.x - 26}
-            y1={planRect.y}
-            x2={planRect.x - 26}
-            y2={planRect.y + planRect.height}
-            stroke={dimLineColor}
-            strokeWidth={1.1}
-          />
-          <line
-            x1={planRect.x - 31}
-            y1={planRect.y}
-            x2={planRect.x - 21}
-            y2={planRect.y}
-            stroke={dimLineColor}
-            strokeWidth={1.1}
-          />
-          <line
-            x1={planRect.x - 31}
-            y1={planRect.y + planRect.height}
-            x2={planRect.x - 21}
-            y2={planRect.y + planRect.height}
-            stroke={dimLineColor}
-            strokeWidth={1.1}
-          />
-          <g
-            transform={`translate(${planRect.x - 26}, ${planRect.y + planRect.height / 2}) rotate(-90)`}
-          >
-            <rect x={-36} y={-10} width={72} height={20} rx={4} fill={labelBgFill} />
-            <text
-              x={0}
-              y={4}
-              textAnchor="middle"
-              fontSize={12}
-              fontWeight={700}
-              fontFamily="var(--font-mono)"
-              fill={dimTextColor}
-            >
-              {formatFloorPlanDim(config.roomDepthM, unit)}
-            </text>
-          </g>
-        </g>
+            return (
+              <g key={`wall-edge-${idx}`}>
+                {/* Highlight active/hovered wall */}
+                {isActiveEdge && (
+                  <line
+                    x1={pA.sx}
+                    y1={pA.sy}
+                    x2={pB.sx}
+                    y2={pB.sy}
+                    stroke={accentHex}
+                    strokeWidth={6}
+                    strokeLinecap="round"
+                    pointerEvents="none"
+                  />
+                )}
+                {/* Wide invisible drag hit line */}
+                <line
+                  x1={pA.sx}
+                  y1={pA.sy}
+                  x2={pB.sx}
+                  y2={pB.sy}
+                  stroke="transparent"
+                  strokeWidth={20}
+                  data-testid={`floor-plan-wall-edge-${idx}`}
+                  className={draggingEdgeIdx === idx ? 'cursor-grabbing' : 'cursor-move'}
+                  onPointerEnter={() => setHoveredEdgeIdx(idx)}
+                  onPointerLeave={() =>
+                    setHoveredEdgeIdx((cur) => (cur === idx ? null : cur))
+                  }
+                  onPointerDown={(e) => handleEdgePointerDown(e, idx)}
+                  onPointerMove={(e) => handleEdgePointerMove(e, idx)}
+                  onPointerUp={(e) => handleEdgePointerUp(e, idx)}
+                  onPointerCancel={(e) => handleEdgePointerUp(e, idx)}
+                />
+                {/* Subtle wall midpoint stretch pill */}
+                <circle
+                  cx={midX}
+                  cy={midY}
+                  r={isActiveEdge ? 5 : 3.5}
+                  fill={isActiveEdge ? accentHex : isDark ? '#e4e4e7' : '#ffffff'}
+                  stroke={accentHex}
+                  strokeWidth={1.6}
+                  pointerEvents="none"
+                />
+                {/* Live per-wall length readout on custom shapes or during drag */}
+                {showPerWallLengths && (
+                  <g transform={`translate(${labelX}, ${labelY})`} pointerEvents="none">
+                    <rect
+                      x={-22}
+                      y={-8}
+                      width={44}
+                      height={16}
+                      rx={4}
+                      fill={labelBgFill}
+                      fillOpacity={0.92}
+                      stroke={isActiveEdge ? accentHex : dimLineColor}
+                      strokeWidth={isActiveEdge ? 1 : 0.6}
+                    />
+                    <text
+                      x={0}
+                      y={3}
+                      textAnchor="middle"
+                      fontSize={9}
+                      fontWeight={700}
+                      fontFamily="var(--font-mono)"
+                      fill={isActiveEdge ? accentHex : dimTextColor}
+                    >
+                      {formatFloorPlanDim(edge.lengthM, unit)}
+                    </text>
+                  </g>
+                )}
+              </g>
+            );
+          })}
 
-        {/* Draggable Pole Markers (dynamically scaled to room space) */}
+        {/* Interactive Corner Vertex Drag Handles (non-replica rooms) */}
+        {!isReplicaMode &&
+          polygonScreenPts.map((pt, idx) => {
+            const isActiveVert = draggingVertexIdx === idx || hoveredVertexIdx === idx;
+            return (
+              <g
+                key={`wall-vertex-${idx}`}
+                transform={`translate(${pt.sx}, ${pt.sy})`}
+                data-testid={`floor-plan-vertex-${idx}`}
+                className={draggingVertexIdx === idx ? 'cursor-grabbing' : 'cursor-grab'}
+                onPointerEnter={() => setHoveredVertexIdx(idx)}
+                onPointerLeave={() =>
+                  setHoveredVertexIdx((cur) => (cur === idx ? null : cur))
+                }
+                onPointerDown={(e) => handleVertexPointerDown(e, idx)}
+                onPointerMove={(e) => handleVertexPointerMove(e, idx)}
+                onPointerUp={(e) => handleVertexPointerUp(e, idx)}
+                onPointerCancel={(e) => handleVertexPointerUp(e, idx)}
+              >
+                <circle r={16} fill="transparent" />
+                {isActiveVert && <circle r={11} fill={accentHex} fillOpacity={0.22} />}
+                <circle
+                  r={isActiveVert ? 6.5 : 5}
+                  fill="#ffffff"
+                  stroke={isActiveVert ? accentHex : wallStroke}
+                  strokeWidth={isActiveVert ? 2.4 : 1.8}
+                />
+              </g>
+            );
+          })}
+
+        {/* Top & Left External Architectural Dimension Lines (standard rectangular rooms when idle) */}
+        {isStandardRect && !isWallDragging && (
+          <>
+            <g pointerEvents="none">
+              <line
+                x1={planRect.x}
+                y1={planRect.y - 24}
+                x2={planRect.x + planRect.width}
+                y2={planRect.y - 24}
+                stroke={dimLineColor}
+                strokeWidth={1.1}
+              />
+              <line
+                x1={planRect.x}
+                y1={planRect.y - 29}
+                x2={planRect.x}
+                y2={planRect.y - 19}
+                stroke={dimLineColor}
+                strokeWidth={1.1}
+              />
+              <line
+                x1={planRect.x + planRect.width}
+                y1={planRect.y - 29}
+                x2={planRect.x + planRect.width}
+                y2={planRect.y - 19}
+                stroke={dimLineColor}
+                strokeWidth={1.1}
+              />
+              <rect
+                x={planRect.x + planRect.width / 2 - 36}
+                y={planRect.y - 34}
+                width={72}
+                height={20}
+                rx={4}
+                fill={labelBgFill}
+              />
+              <text
+                x={planRect.x + planRect.width / 2}
+                y={planRect.y - 20}
+                textAnchor="middle"
+                fontSize={12}
+                fontWeight={700}
+                fontFamily="var(--font-mono)"
+                fill={dimTextColor}
+              >
+                {formatFloorPlanDim(config.roomWidthM, unit)}
+              </text>
+            </g>
+
+            <g pointerEvents="none">
+              <line
+                x1={planRect.x - 26}
+                y1={planRect.y}
+                x2={planRect.x - 26}
+                y2={planRect.y + planRect.height}
+                stroke={dimLineColor}
+                strokeWidth={1.1}
+              />
+              <line
+                x1={planRect.x - 31}
+                y1={planRect.y}
+                x2={planRect.x - 21}
+                y2={planRect.y}
+                stroke={dimLineColor}
+                strokeWidth={1.1}
+              />
+              <line
+                x1={planRect.x - 31}
+                y1={planRect.y + planRect.height}
+                x2={planRect.x - 21}
+                y2={planRect.y + planRect.height}
+                stroke={dimLineColor}
+                strokeWidth={1.1}
+              />
+              <g
+                transform={`translate(${planRect.x - 26}, ${planRect.y + planRect.height / 2}) rotate(-90)`}
+              >
+                <rect x={-36} y={-10} width={72} height={20} rx={4} fill={labelBgFill} />
+                <text
+                  x={0}
+                  y={4}
+                  textAnchor="middle"
+                  fontSize={12}
+                  fontWeight={700}
+                  fontFamily="var(--font-mono)"
+                  fill={dimTextColor}
+                >
+                  {formatFloorPlanDim(config.roomDepthM, unit)}
+                </text>
+              </g>
+            </g>
+          </>
+        )}
+
+        {/* Draggable Pole Markers */}
         {poles.map((pole, idx) => {
-          const pt = worldToFloorPlan(
-            pole.x,
-            pole.z,
-            config.roomWidthM,
-            config.roomDepthM,
-            planRect
-          );
+          const pt = worldToFloorPlan(pole.x, pole.z, projRoomW, projRoomD, planRect);
           const isActive = pole.id === activePole.id;
           const isDragging = draggingPoleId === pole.id;
           const isHovered = hoveredPoleId === pole.id;
+          const isViolated = violatedSet.has(pole.id);
           const finishSpec = POLE_FINISHES[pole.finish];
           const tag = `P${idx + 1}`;
+          const markerAccent = isViolated ? '#ef4444' : accentHex;
 
           return (
             <g
@@ -930,32 +1307,28 @@ export function FloorPlanView({
               onKeyDown={(e) => handlePoleKeyDown(e, pole)}
               style={{ outline: 'none' }}
             >
-              {/* Generous invisible hit circle for effortless touch & mouse grabbing */}
-              <circle r={26} fill="transparent" />
+              <circle r={24} fill="transparent" />
 
-              {/* Outer active / hover halo */}
-              {(isActive || isHovered) && (
+              {(isActive || isHovered || isViolated) && (
                 <circle
                   r={isDragging ? 20 : isHovered ? 18 : 16}
-                  fill={accentHex}
+                  fill={markerAccent}
                   fillOpacity={isDragging ? 0.28 : isHovered ? 0.22 : 0.16}
                 />
               )}
 
-              {/* Crisp white framing ring + inner finish swatch dot */}
               <circle
                 r={isActive || isHovered ? 10.5 : 8.5}
                 fill="#ffffff"
-                stroke={isActive || isHovered ? accentHex : '#57534e'}
-                strokeWidth={isActive ? 2.5 : isHovered ? 2 : 1.5}
+                stroke={isActive || isHovered || isViolated ? markerAccent : '#57534e'}
+                strokeWidth={isActive || isViolated ? 2.5 : isHovered ? 2 : 1.5}
               />
               <circle
                 r={isActive ? 6.2 : 5}
-                fill={isActive ? accentHex : finishSpec.swatchHex}
+                fill={isActive || isViolated ? markerAccent : finishSpec.swatchHex}
               />
               <circle r={2.2} fill={finishSpec.swatchHex} />
 
-              {/* Pole Tag Label (P1, P2...) */}
               <text
                 x={0}
                 y={-18}
@@ -963,7 +1336,7 @@ export function FloorPlanView({
                 fontSize={12}
                 fontWeight={700}
                 fontFamily="var(--font-display)"
-                fill={isActive ? accentHex : dimTextColor}
+                fill={isActive || isViolated ? markerAccent : dimTextColor}
               >
                 {tag}
               </text>
@@ -972,25 +1345,88 @@ export function FloorPlanView({
         })}
       </svg>
 
+      {/* Desktop Left (below Mode Bar): Room Shape Presets + 4–10 Walls Input */}
+      {!isReplicaMode && (
+        <div
+          data-testid="floor-plan-shape-bar"
+          className={`hidden sm:flex absolute top-[62px] left-4 z-20 items-center gap-1 p-1 rounded-xl border ${surfaceToolbarClass}`}
+        >
+          {ROOM_SHAPE_PRESETS.map((preset) => {
+            const active =
+              (config.roomShapePreset ?? 'rect-4') === preset.id &&
+              currentWallCount === preset.walls;
+            return (
+              <button
+                key={preset.id}
+                type="button"
+                data-testid={`fp-shape-${preset.id}`}
+                onClick={() => onChangeRoomShape(preset.id, preset.walls)}
+                aria-pressed={active}
+                className={`px-2 py-1 rounded-lg border text-[10.5px] font-semibold transition-colors whitespace-nowrap ${
+                  active ? shapeBtnActive : `border-transparent ${toolBtnHover}`
+                }`}
+              >
+                {preset.shortLabel}
+              </button>
+            );
+          })}
+          <span
+            className={`h-4 w-px mx-0.5 ${isDark ? 'bg-white/15' : 'bg-stone-300'}`}
+            aria-hidden="true"
+          />
+          <label
+            htmlFor="fp-wall-count-input"
+            className={`text-[10px] font-semibold pl-0.5 ${
+              isDark ? 'text-zinc-300' : 'text-stone-600'
+            }`}
+          >
+            Walls
+          </label>
+          <input
+            id="fp-wall-count-input"
+            data-testid="fp-wall-count-input"
+            type="number"
+            min={MIN_CUSTOM_WALLS}
+            max={MAX_CUSTOM_WALLS}
+            value={currentWallCount}
+            onChange={(e) => {
+              const raw = Math.round(Number(e.target.value));
+              if (!Number.isFinite(raw)) return;
+              const clamped = Math.max(MIN_CUSTOM_WALLS, Math.min(MAX_CUSTOM_WALLS, raw));
+              onChangeRoomShape(clamped === 4 ? 'rect-4' : 'custom', clamped);
+            }}
+            className={`w-11 rounded-lg border px-1 py-0.5 text-center font-mono text-[11px] font-bold tabular-nums outline-none ${
+              isDark
+                ? 'bg-black/35 border-white/18 text-white'
+                : 'bg-white/90 border-stone-300 text-stone-900'
+            }`}
+          />
+        </div>
+      )}
+
       {/* Top-Right (Desktop) / Top-Center below Mode Bar (Mobile) Frosted Blueprint Controls */}
-      <div className="absolute top-[50px] sm:top-3 left-1/2 -translate-x-1/2 sm:left-auto sm:translate-x-0 sm:right-4 z-20 flex flex-col items-center sm:items-end gap-2 max-w-[calc(100vw-16px)]">
+      <div className="absolute top-[50px] sm:top-3 left-1/2 -translate-x-1/2 sm:left-auto sm:translate-x-0 sm:right-4 z-20 flex flex-col items-center sm:items-end gap-1.5 sm:gap-2 max-w-[calc(100vw-16px)]">
         <div
           className={`hidden sm:flex items-center gap-3 px-3 py-1.5 rounded-xl border text-[11px] ${surfaceToolbarClass}`}
         >
           <span className="font-mono font-semibold tabular-nums">
-            {formatFloorArea(config.roomWidthM, config.roomDepthM, unit)}
+            {currentWallCount} Walls · {areaLabel}
           </span>
           <span className={isDark ? 'text-zinc-600' : 'text-stone-300'} aria-hidden="true">
             |
           </span>
           <span className={isDark ? 'text-zinc-300' : 'text-stone-600'}>
-            {draggingPoleId
-              ? dragBoundaryHit.pole
-                ? 'Min pole spacing reached'
-                : dragBoundaryHit.wall
-                  ? `Min ${formatFloorPlanDim(wallMarginM, unit)} wall margin`
-                  : `Moving ${activePole.label} · ${activePole.x.toFixed(2)}m, ${activePole.z.toFixed(2)}m`
-              : 'Drag pole to move · Right-click to edit'}
+            {draggingVertexIdx !== null
+              ? 'Reshaping corner · Release to sync 3D'
+              : draggingEdgeIdx !== null
+                ? 'Stretching wall · Release to sync 3D'
+                : draggingPoleId
+                  ? dragBoundaryHit.pole
+                    ? 'Min pole spacing reached'
+                    : dragBoundaryHit.wall
+                      ? `Min ${formatFloorPlanDim(wallMarginM, unit)} wall margin`
+                      : `Moving ${activePole.label} · ${activePole.x.toFixed(2)}m, ${activePole.z.toFixed(2)}m`
+                  : 'Drag poles, walls or corners to customize'}
           </span>
         </div>
 
@@ -1081,6 +1517,69 @@ export function FloorPlanView({
             </button>
           </div>
         </div>
+
+        {/* Mobile Compact Shape Presets + Walls Count Row */}
+        {!isReplicaMode && (
+          <div
+            className={`flex sm:hidden items-center gap-1 px-1.5 py-1 rounded-xl border max-w-full overflow-x-auto ${surfaceToolbarClass}`}
+          >
+            {ROOM_SHAPE_PRESETS.map((preset) => {
+              const active =
+                (config.roomShapePreset ?? 'rect-4') === preset.id &&
+                currentWallCount === preset.walls;
+              return (
+                <button
+                  key={`mob-${preset.id}`}
+                  type="button"
+                  onClick={() => onChangeRoomShape(preset.id, preset.walls)}
+                  aria-pressed={active}
+                  className={`px-2 py-0.5 rounded-lg border text-[10px] font-semibold whitespace-nowrap shrink-0 ${
+                    active ? shapeBtnActive : `border-transparent ${toolBtnHover}`
+                  }`}
+                >
+                  {preset.shortLabel}
+                </button>
+              );
+            })}
+            <input
+              aria-label="Number of walls (4 to 10)"
+              type="number"
+              min={MIN_CUSTOM_WALLS}
+              max={MAX_CUSTOM_WALLS}
+              value={currentWallCount}
+              onChange={(e) => {
+                const raw = Math.round(Number(e.target.value));
+                if (!Number.isFinite(raw)) return;
+                const clamped = Math.max(MIN_CUSTOM_WALLS, Math.min(MAX_CUSTOM_WALLS, raw));
+                onChangeRoomShape(clamped === 4 ? 'rect-4' : 'custom', clamped);
+              }}
+              className={`w-10 rounded-md border px-1 py-0.5 text-center font-mono text-[10px] font-bold shrink-0 outline-none ${
+                isDark
+                  ? 'bg-black/35 border-white/18 text-white'
+                  : 'bg-white/90 border-stone-300 text-stone-900'
+              }`}
+            />
+          </div>
+        )}
+
+        {/* Strict Clearance Violation Notice Pill */}
+        {clearanceEval.hasViolation && (
+          <div
+            role="status"
+            data-testid="floor-plan-clearance-warning"
+            className={`rounded-xl border px-2.5 py-1 text-[10.5px] font-medium inline-flex items-center gap-1.5 shadow-md max-w-[min(360px,calc(100vw-24px))] ${
+              isDark
+                ? 'bg-rose-950/85 border-rose-500/55 text-rose-100'
+                : 'bg-rose-50/95 border-rose-400/75 text-rose-900'
+            }`}
+          >
+            <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-rose-500" aria-hidden="true" />
+            <span className="leading-snug">
+              {clearanceEval.message ??
+                `Minimum ${Math.round(clearanceEval.requiredRadiusM * 3.28084)} ft clearance required.`}
+            </span>
+          </div>
+        )}
       </div>
     </div>
   );

@@ -105,7 +105,7 @@ export function Modals({
     return Array.from(map.values());
   }, [quote.lines, config.heightUnit]);
 
-  if (activeModal === 'none') return null;
+  if (activeModal === 'none' || activeModal === 'install-demo') return null;
 
   const handleCadExport = async (format: CadFormat) => {
     setExportingFormat(format);
