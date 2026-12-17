@@ -735,50 +735,93 @@ export function createPoleAssembly(textures: ProceduralTextureSet): PoleAssembly
     topMountGroup.position.y = topMountYPos;
 
     if (isVaulted) {
-      // Articulating clevis yoke tilted to match the exact rendered room ceiling slope
+      // Authentic X-POLE Vaulted Ceiling Articulating Mount tilted flush to the roof slope
       const tiltGroup = new THREE.Group();
       tiltGroup.rotation.z = vaultRad;
 
+      // Heavy beveled steel vaulted ceiling plate
       const ceilingPlate = new THREE.Mesh(
-        new THREE.BoxGeometry(0.19, 0.012, 0.14),
+        new THREE.BoxGeometry(0.24, 0.016, 0.18),
         darkAnodizedMat
       );
-      ceilingPlate.position.y = -0.006;
+      ceilingPlate.position.y = -0.008;
       ceilingPlate.castShadow = true;
 
-      // Two clevis ears
-      const earGeo = new THREE.BoxGeometry(0.014, 0.068, 0.056);
-      const earL = new THREE.Mesh(earGeo, hardenedSteelMat);
-      earL.position.set(-0.032, -0.044, 0);
-      const earR = new THREE.Mesh(earGeo, hardenedSteelMat);
-      earR.position.set(0.032, -0.044, 0);
+      // Brushed-silver perimeter bevel trim under ceiling plate for crisp contrast against dark or light ceilings
+      const plateTrim = new THREE.Mesh(
+        new THREE.BoxGeometry(0.215, 0.006, 0.155),
+        machinedAlumMat
+      );
+      plateTrim.position.y = -0.019;
 
-      for (const ox of [-0.072, 0.072]) {
-        for (const oz of [-0.046, 0.046]) {
-          const bolt = createHexBoltMesh(0.01, 0.009, 0.01, blackOxideBoltMat);
+      // Dual machined silver articulating clevis ears
+      const earGeo = new THREE.BoxGeometry(0.016, 0.088, 0.068);
+      const earL = new THREE.Mesh(earGeo, machinedAlumMat);
+      earL.position.set(-0.042, -0.062, 0);
+      earL.castShadow = true;
+      const earR = new THREE.Mesh(earGeo, machinedAlumMat);
+      earR.position.set(0.042, -0.062, 0);
+      earR.castShadow = true;
+
+      // 4 stainless corner structural lag bolts
+      for (const ox of [-0.092, 0.092]) {
+        for (const oz of [-0.064, 0.064]) {
+          const bolt = createHexBoltMesh(0.012, 0.011, 0.012, machinedAlumMat);
           bolt.rotation.x = Math.PI;
-          bolt.position.set(ox, -0.012, oz);
+          bolt.position.set(ox, -0.018, oz);
           tiltGroup.add(bolt);
         }
       }
-      tiltGroup.add(ceilingPlate, earL, earR);
+      tiltGroup.add(ceilingPlate, plateTrim, earL, earR);
 
-      // Horizontal M16 hardened pivot clevis pin + vertical coupler
-      const clevisPin = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.01, 0.01, 0.095, 20),
+      // Machined articulating pivot knuckle + transverse M16 stainless clevis pin with end caps
+      const pivotKnuckle = new THREE.Mesh(
+        new THREE.SphereGeometry(0.036, 24, 18),
         machinedAlumMat
       );
-      clevisPin.rotation.z = Math.PI / 2;
-      clevisPin.position.y = -0.062;
+      pivotKnuckle.position.y = -0.082;
+      pivotKnuckle.castShadow = true;
 
+      const clevisPin = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.013, 0.013, 0.125, 22),
+        hardenedSteelMat
+      );
+      clevisPin.rotation.z = Math.PI / 2;
+      clevisPin.position.y = -0.082;
+
+      const pinCapL = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.018, 0.018, 0.012, 6),
+        machinedAlumMat
+      );
+      pinCapL.rotation.z = Math.PI / 2;
+      pinCapL.position.set(-0.064, -0.082, 0);
+      const pinCapR = pinCapL.clone();
+      pinCapR.position.x = 0.064;
+
+      // Stepped heavy anodized vaulted adapter collar + precision silver ring meeting the vertical shaft
       const verticalYoke = new THREE.Mesh(
-        new THREE.CylinderGeometry(r + 0.01, r + 0.007, 0.08, 28),
+        new THREE.CylinderGeometry(r + 0.018, r + 0.012, 0.095, 32),
         darkAnodizedMat
       );
-      verticalYoke.position.y = -0.095;
+      verticalYoke.position.y = -0.135;
+      verticalYoke.castShadow = true;
 
-      topMountGroup.add(tiltGroup, clevisPin, verticalYoke);
-      addHitProxy(topMountGroup, 'top-mount', 0.15, 0.15, -0.07);
+      const yokeRing = new THREE.Mesh(
+        new THREE.TorusGeometry(r + 0.017, 0.0045, 10, 32),
+        machinedAlumMat
+      );
+      yokeRing.rotation.x = Math.PI / 2;
+      yokeRing.position.y = -0.105;
+
+      const lowerRing = new THREE.Mesh(
+        new THREE.TorusGeometry(r + 0.012, 0.0035, 10, 32),
+        machinedAlumMat
+      );
+      lowerRing.rotation.x = Math.PI / 2;
+      lowerRing.position.y = -0.178;
+
+      topMountGroup.add(tiltGroup, pivotKnuckle, clevisPin, pinCapL, pinCapR, verticalYoke, yokeRing, lowerRing);
+      addHitProxy(topMountGroup, 'top-mount', 0.18, 0.2, -0.095);
     } else if (config.mount === 'tension') {
       // Articulating 380mm ceiling dome + elastomer pad + top bearing cup
       const padGeo = new THREE.CylinderGeometry(0.19, 0.19, 0.008, 44);

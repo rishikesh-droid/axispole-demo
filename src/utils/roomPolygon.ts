@@ -408,7 +408,7 @@ export function movePolygonVertex(
   vertexIndex: number,
   targetX: number,
   targetZ: number,
-  maxDimensionM = 20.0
+  maxDimensionM = 30.48
 ): RoomPoint2D[] | null {
   const cw = ensureClockwisePolygon(poly);
   if (vertexIndex < 0 || vertexIndex >= cw.length) return null;
@@ -442,7 +442,7 @@ export function movePolygonEdge(
   edgeIndex: number,
   deltaX: number,
   deltaZ: number,
-  maxDimensionM = 20.0
+  maxDimensionM = 30.48
 ): RoomPoint2D[] | null {
   const cw = ensureClockwisePolygon(poly);
   const n = cw.length;
@@ -664,4 +664,62 @@ export function computeMaxPolesForRoom(
     usableWidthM: Number(Math.max(0, bounds.widthM - safeR * 2).toFixed(2)),
     usableDepthM: Number(Math.max(0, bounds.depthM - safeR * 2).toFixed(2)),
   };
+}
+
+/**
+ * Clips a 2D XZ polygon to the vertical strip minX <= x <= maxX using
+ * Sutherland-Hodgman half-plane clipping. Used to slice custom N-wall vaulted
+ * ceilings cleanly along multi-bay roof planes.
+ */
+export function clipPolygonToXBand(
+  poly: RoomPoint2D[],
+  minX: number,
+  maxX: number
+): RoomPoint2D[] {
+  const clipHalfPlane = (
+    input: RoomPoint2D[],
+    isInside: (p: RoomPoint2D) => boolean,
+    boundX: number
+  ): RoomPoint2D[] => {
+    if (input.length === 0) return [];
+    const output: RoomPoint2D[] = [];
+    for (let i = 0; i < input.length; i++) {
+      const curr = input[i];
+      const prev = input[(i + input.length - 1) % input.length];
+      const currIn = isInside(curr);
+      const prevIn = isInside(prev);
+
+      if (currIn !== prevIn) {
+        const dx = curr.x - prev.x;
+        const t = Math.abs(dx) > 1e-8 ? (boundX - prev.x) / dx : 0.5;
+        output.push({
+          x: boundX,
+          z: prev.z + t * (curr.z - prev.z),
+        });
+      }
+      if (currIn) {
+        output.push({ x: curr.x, z: curr.z });
+      }
+    }
+    return output;
+  };
+
+  const afterMin = clipHalfPlane(poly, (p) => p.x >= minX - 1e-5, minX);
+  const afterMax = clipHalfPlane(afterMin, (p) => p.x <= maxX + 1e-5, maxX);
+  // Deduplicate near-coincident consecutive vertices
+  const clean: RoomPoint2D[] = [];
+  for (const p of afterMax) {
+    const last = clean[clean.length - 1];
+    if (!last || Math.hypot(p.x - last.x, p.z - last.z) > 1e-4) {
+      clean.push(p);
+    }
+  }
+  if (
+    clean.length >= 2 &&
+    Math.hypot(clean[0].x - clean[clean.length - 1].x, clean[0].z - clean[clean.length - 1].z) <=
+      1e-4
+  ) {
+    clean.pop();
+  }
+  return clean.length >= 3 ? clean : [];
 }

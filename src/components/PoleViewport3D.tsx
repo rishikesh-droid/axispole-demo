@@ -422,7 +422,7 @@ export const PoleViewport3D = forwardRef<PoleViewportHandle, PoleViewport3DProps
       const height = container.clientHeight || window.innerHeight;
 
       const scene = new THREE.Scene();
-      const camera = new THREE.PerspectiveCamera(44, width / height, 0.05, 240);
+      const camera = new THREE.PerspectiveCamera(44, width / height, 0.05, 500);
       const initialCam = computeCameraPreset('full-rig', stateRef.current.config.ceilingHeightCm);
       camera.position.copy(initialCam.pos);
 
@@ -614,9 +614,9 @@ export const PoleViewport3D = forwardRef<PoleViewportHandle, PoleViewport3DProps
         );
         const violatedSet = new Set(clearanceEval.violatedPoleIds);
 
-        // Scale zoom-out distance dynamically for large commercial studios (up to 20m × 20m)
+        // Scale zoom-out distance dynamically for large commercial studios (up to 100 ft / 30.48 m)
         const maxRoomSpan = Math.max(s.config.roomWidthM, s.config.roomDepthM);
-        controls.maxDistance = Math.max(24, maxRoomSpan * 3.4);
+        controls.maxDistance = Math.max(28, maxRoomSpan * 3.8);
 
         for (let i = 0; i < polePool.length; i++) {
           const item = rendered[i];

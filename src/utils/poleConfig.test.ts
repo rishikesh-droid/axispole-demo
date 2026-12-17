@@ -12,6 +12,8 @@ import {
   computeFullRoomCamera,
   computeInRoomOrbitPosition,
   computeLocalCeilingHeightCm,
+  computeVaultBayLayout,
+  computeVaultedCeilingHeightAtX,
   createInitialPoles,
   createNextPoleInstance,
   DEFAULT_CONFIG,
@@ -27,7 +29,9 @@ import {
   getMinPoleSeparationM,
   getMinRoomSizeM,
   getWallClearanceMarginM,
+  HOME_MAX_ROOM_SIZE_M,
   isDarkLighting,
+  isHomeEnvironmentEligible,
   isPositionValidForNewPole,
   LIGHTING_PRESETS,
   MAX_CEILING_HEIGHT_CM,
@@ -421,9 +425,9 @@ test('space-aware pole placement fits multiple poles in large rooms while strict
   );
 });
 
-test('evaluateRoomPoleClearance flags insufficient clearance for red-ring display and supports 20m studios', () => {
+test('evaluateRoomPoleClearance flags insufficient clearance for red-ring display and supports 100ft (30.48m) studios', () => {
   assert.equal(DEFAULT_CONFIG.environment, 'studio');
-  assert.equal(MAX_ROOM_SIZE_M, 20.0);
+  assert.equal(MAX_ROOM_SIZE_M, 30.48);
 
   const ok = evaluateRoomPoleClearance([{ id: 'p1', x: 0, z: 0 }], 5.4, 5.2, 1.83);
   assert.equal(ok.hasViolation, false);
@@ -449,4 +453,45 @@ test('evaluateRoomPoleClearance flags insufficient clearance for red-ring displa
   assert.equal(closePoles.hasViolation, true);
   assert.deepEqual(closePoles.violatedPoleIds, ['p1', 'p2']);
 });
+
+test('isHomeEnvironmentEligible allows standard 4-wall rooms up to 25 ft and restricts larger or multi-wall rooms to Studio', () => {
+  assert.equal(HOME_MAX_ROOM_SIZE_M, 7.62);
+  assert.equal(isHomeEnvironmentEligible(5.4, 5.2, 4, undefined), true);
+  assert.equal(isHomeEnvironmentEligible(7.62, 7.62, 4, undefined), true);
+  assert.equal(isHomeEnvironmentEligible(7.8, 5.2, 4, undefined), false);
+  assert.equal(isHomeEnvironmentEligible(30.48, 30.48, 4, undefined), false);
+  assert.equal(isHomeEnvironmentEligible(5.4, 5.2, 6, undefined), false);
+  assert.equal(
+    isHomeEnvironmentEligible(5.4, 5.2, 4, [
+      { x: -3.2, z: -2.6 },
+      { x: 2.7, z: -2.6 },
+      { x: 2.7, z: 2.6 },
+      { x: -2.2, z: 2.6 },
+    ]),
+    false
+  );
+});
+
+test('multi-bay vaulted ceiling preserves genuine roof pitch even at 100ft (30.48m) studio span', () => {
+  const stdBay = computeVaultBayLayout(5.4, 'vaulted');
+  assert.equal(stdBay.bayCount, 1);
+
+  const largeBay = computeVaultBayLayout(30.48, 'vaulted');
+  assert.equal(largeBay.bayCount, 7);
+  assert.ok(largeBay.bayWidthM > 4.0 && largeBay.bayWidthM < 5.0);
+
+  const rad100 = computeEffectiveVaultRad(3.2, 30.48, 'vaulted', 22);
+  assert.ok(rad100 > 0.32, `Expected full vault angle at 100ft (>0.32 rad), got ${rad100}`);
+
+  // Center x = 0 always lands at exact nominal ceiling height H
+  const hCenter = computeVaultedCeilingHeightAtX(3.2, 30.48, 'vaulted', 22, 0);
+  assert.ok(Math.abs(hCenter - 3.2) < 1e-4);
+
+  // Off-center poles across all 7 bays always stay above safe floor minimum
+  for (let x = -14; x <= 14; x += 2) {
+    const hAtX = computeVaultedCeilingHeightAtX(3.2, 30.48, 'vaulted', 22, x);
+    assert.ok(hAtX >= 2.0 && hAtX <= 4.35, `Vault height out of range at x=${x}: ${hAtX}`);
+  }
+});
+
 

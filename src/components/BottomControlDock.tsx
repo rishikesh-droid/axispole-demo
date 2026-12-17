@@ -48,6 +48,7 @@ import {
   DIAMETER_OPTIONS,
   getCushionHeightCm,
   isDarkLighting,
+  isHomeEnvironmentEligible,
   LIGHTING_PRESETS,
   MAX_CEILING_HEIGHT_CM,
   MAX_POLE_HEIGHT_CM,
@@ -58,6 +59,7 @@ import {
   MIN_ROOM_SIZE_M,
   POLE_FINISHES,
 } from '../utils/poleConfig';
+import type { ToastTone } from './ToastNotice';
 import {
   computeMaxPolesForRoom,
   computePolygonAreaSqM,
@@ -116,6 +118,7 @@ interface BottomControlDockProps {
   onChangeCameraMotion: (mode: CameraMotionMode) => void;
   onFocusCamera: (preset: CameraFocusId) => void;
   onChangeRoomShape: (preset: RoomShapePresetId, wallCount: number) => void;
+  onNotify?: (message: string, tone?: ToastTone) => void;
   contextualStrip?: ReactNode;
 }
 
@@ -167,7 +170,7 @@ export function BottomControlDock({
   isImportingGlb = false,
   hasRoomReplica,
   hasGlbRoomReplica = false,
-  roomReplicaWallCount = 4,
+  roomReplicaWallCount: _roomReplicaWallCount = 4,
   onOpenModal,
   compareMode,
   onToggleCompareMode,
@@ -177,11 +180,20 @@ export function BottomControlDock({
   onChangeCameraMotion,
   onFocusCamera,
   onChangeRoomShape,
+  onNotify,
   contextualStrip,
 }: BottomControlDockProps) {
   const materialAvatars = useMemo(() => getPoleMaterialAvatars(), []);
   const [viewedQuoteTier, setViewedQuoteTier] = useState<PriceTierId>('retail');
   const isWholesaleLockedView = viewedQuoteTier !== 'retail';
+
+  // Draft input strings allow smooth multi-digit typing (e.g. "100" or "120") before min-clamping on blur/Enter
+  const [widthDraft, setWidthDraft] = useState<string | null>(null);
+  const [lengthDraft, setLengthDraft] = useState<string | null>(null);
+  const [ceilFtDraft, setCeilFtDraft] = useState<string | null>(null);
+  const [ceilInDraft, setCeilInDraft] = useState<string | null>(null);
+  const [ceilMmDraft, setCeilMmDraft] = useState<string | null>(null);
+  const [wallsDraft, setWallsDraft] = useState<string | null>(null);
 
   const activeResolution = useMemo(
     () =>
@@ -248,6 +260,53 @@ export function BottomControlDock({
   const ceilingMm = Math.round(config.ceilingHeightCm * 10);
 
   const isMyRoomReadOnly = config.environment === 'replica' && hasRoomReplica;
+  const homeEligible = isHomeEnvironmentEligible(
+    config.roomWidthM,
+    config.roomDepthM,
+    config.roomWallCount ?? 4,
+    config.environment === 'replica' ? undefined : config.roomPolygon
+  );
+  const maxDimDisplay = config.heightUnit === 'ft' ? 100 : Number(MAX_ROOM_SIZE_M.toFixed(2));
+  const minDimDisplay =
+    config.heightUnit === 'ft' ? Number((minRoomSizeM * 3.28084).toFixed(1)) : minRoomSizeM;
+  const maxDimLabel = config.heightUnit === 'ft' ? '100 ft' : `${MAX_ROOM_SIZE_M.toFixed(1)} m (100 ft)`;
+  const minDimLabel =
+    config.heightUnit === 'ft' ? `${minDimDisplay} ft` : `${minRoomSizeM.toFixed(1)} m`;
+
+  const commitRoomDim = (axis: 'width' | 'length', rawStr: string) => {
+    const label = axis === 'width' ? 'width' : 'length';
+    const raw = Number(rawStr);
+    if (!rawStr.trim() || !Number.isFinite(raw)) return;
+    if (raw > maxDimDisplay) {
+      onChangeConfig(axis === 'width' ? { roomWidthM: MAX_ROOM_SIZE_M } : { roomDepthM: MAX_ROOM_SIZE_M });
+      onNotify?.(`Maximum room ${label} is ${maxDimLabel}.`, 'warning');
+      return;
+    }
+    if (raw < minDimDisplay) {
+      onChangeConfig(axis === 'width' ? { roomWidthM: minRoomSizeM } : { roomDepthM: minRoomSizeM });
+      onNotify?.(`Minimum room ${label} is ${minDimLabel}.`, 'warning');
+      return;
+    }
+    const meters = config.heightUnit === 'ft' ? raw / 3.28084 : raw;
+    const clampedM = Number(Math.max(minRoomSizeM, Math.min(MAX_ROOM_SIZE_M, meters)).toFixed(2));
+    onChangeConfig(axis === 'width' ? { roomWidthM: clampedM } : { roomDepthM: clampedM });
+  };
+
+  const commitWallsCount = (rawStr: string) => {
+    const raw = Math.round(Number(rawStr));
+    if (!rawStr.trim() || !Number.isFinite(raw)) return;
+    if (raw > MAX_CUSTOM_WALLS) {
+      onChangeRoomShape('custom', MAX_CUSTOM_WALLS);
+      onNotify?.(`Maximum supported room shape is ${MAX_CUSTOM_WALLS} walls.`, 'warning');
+      return;
+    }
+    if (raw < MIN_CUSTOM_WALLS) {
+      onChangeRoomShape('rect-4', MIN_CUSTOM_WALLS);
+      onNotify?.(`Minimum room shape is ${MIN_CUSTOM_WALLS} walls.`, 'warning');
+      return;
+    }
+    onChangeRoomShape(raw === 4 ? 'rect-4' : 'custom', raw);
+  };
 
   const selectedClearanceId =
     config.clearanceRadiusM >= 2.3
@@ -614,27 +673,52 @@ export function BottomControlDock({
                                 readOnly={isMyRoomReadOnly}
                                 disabled={isMyRoomReadOnly}
                                 step={config.heightUnit === 'ft' ? 0.5 : 0.1}
-                                min={
-                                  config.heightUnit === 'ft'
-                                    ? Number((minRoomSizeM * 3.28084).toFixed(1))
-                                    : minRoomSizeM
+                                min={minDimDisplay}
+                                max={maxDimDisplay}
+                                value={
+                                  widthDraft !== null
+                                    ? widthDraft
+                                    : config.heightUnit === 'ft'
+                                      ? roomWidthFt
+                                      : Number(config.roomWidthM.toFixed(1))
                                 }
-                                max={
-                                  config.heightUnit === 'ft'
-                                    ? Number((MAX_ROOM_SIZE_M * 3.28084).toFixed(1))
-                                    : MAX_ROOM_SIZE_M
-                                }
-                                value={config.heightUnit === 'ft' ? roomWidthFt : Number(config.roomWidthM.toFixed(1))}
                                 onChange={(e) => {
                                   if (isMyRoomReadOnly) return;
-                                  const raw = Number(e.target.value);
+                                  const txt = e.target.value;
+                                  if (txt === '') {
+                                    setWidthDraft('');
+                                    return;
+                                  }
+                                  const raw = Number(txt);
                                   if (!Number.isFinite(raw)) return;
-                                  const meters = config.heightUnit === 'ft' ? raw / 3.28084 : raw;
-                                  onChangeConfig({
-                                    roomWidthM: Number(
-                                      Math.max(minRoomSizeM, Math.min(MAX_ROOM_SIZE_M, meters)).toFixed(2)
-                                    ),
-                                  });
+                                  if (raw > maxDimDisplay) {
+                                    setWidthDraft(null);
+                                    onChangeConfig({ roomWidthM: MAX_ROOM_SIZE_M });
+                                    onNotify?.(`Maximum room width is ${maxDimLabel}.`, 'warning');
+                                    return;
+                                  }
+                                  setWidthDraft(txt);
+                                  if (raw >= minDimDisplay) {
+                                    const meters = config.heightUnit === 'ft' ? raw / 3.28084 : raw;
+                                    onChangeConfig({
+                                      roomWidthM: Number(
+                                        Math.max(minRoomSizeM, Math.min(MAX_ROOM_SIZE_M, meters)).toFixed(2)
+                                      ),
+                                    });
+                                  }
+                                }}
+                                onBlur={() => {
+                                  if (widthDraft !== null) {
+                                    commitRoomDim('width', widthDraft);
+                                    setWidthDraft(null);
+                                  }
+                                }}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter' && widthDraft !== null) {
+                                    commitRoomDim('width', widthDraft);
+                                    setWidthDraft(null);
+                                    (e.target as HTMLInputElement).blur();
+                                  }
                                 }}
                                 className={`w-full rounded-lg border px-2.5 py-1.5 pr-7 font-mono text-xs font-semibold tabular-nums outline-none ${inputGlass} ${
                                   isMyRoomReadOnly ? 'opacity-65 cursor-not-allowed' : ''
@@ -653,7 +737,9 @@ export function BottomControlDock({
                               value={Math.round(config.roomWidthM * 10)}
                               onChange={(e) => {
                                 if (isMyRoomReadOnly) return;
-                                onChangeConfig({ roomWidthM: Number(e.target.value) / 10 });
+                                setWidthDraft(null);
+                                const m = Math.min(MAX_ROOM_SIZE_M, Number(e.target.value) / 10);
+                                onChangeConfig({ roomWidthM: m });
                               }}
                               className={`axis-slider w-full ${isMyRoomReadOnly ? 'opacity-45 cursor-not-allowed' : ''}`}
                             />
@@ -671,27 +757,52 @@ export function BottomControlDock({
                                 readOnly={isMyRoomReadOnly}
                                 disabled={isMyRoomReadOnly}
                                 step={config.heightUnit === 'ft' ? 0.5 : 0.1}
-                                min={
-                                  config.heightUnit === 'ft'
-                                    ? Number((minRoomSizeM * 3.28084).toFixed(1))
-                                    : minRoomSizeM
+                                min={minDimDisplay}
+                                max={maxDimDisplay}
+                                value={
+                                  lengthDraft !== null
+                                    ? lengthDraft
+                                    : config.heightUnit === 'ft'
+                                      ? roomLengthFt
+                                      : Number(config.roomDepthM.toFixed(1))
                                 }
-                                max={
-                                  config.heightUnit === 'ft'
-                                    ? Number((MAX_ROOM_SIZE_M * 3.28084).toFixed(1))
-                                    : MAX_ROOM_SIZE_M
-                                }
-                                value={config.heightUnit === 'ft' ? roomLengthFt : Number(config.roomDepthM.toFixed(1))}
                                 onChange={(e) => {
                                   if (isMyRoomReadOnly) return;
-                                  const raw = Number(e.target.value);
+                                  const txt = e.target.value;
+                                  if (txt === '') {
+                                    setLengthDraft('');
+                                    return;
+                                  }
+                                  const raw = Number(txt);
                                   if (!Number.isFinite(raw)) return;
-                                  const meters = config.heightUnit === 'ft' ? raw / 3.28084 : raw;
-                                  onChangeConfig({
-                                    roomDepthM: Number(
-                                      Math.max(minRoomSizeM, Math.min(MAX_ROOM_SIZE_M, meters)).toFixed(2)
-                                    ),
-                                  });
+                                  if (raw > maxDimDisplay) {
+                                    setLengthDraft(null);
+                                    onChangeConfig({ roomDepthM: MAX_ROOM_SIZE_M });
+                                    onNotify?.(`Maximum room length is ${maxDimLabel}.`, 'warning');
+                                    return;
+                                  }
+                                  setLengthDraft(txt);
+                                  if (raw >= minDimDisplay) {
+                                    const meters = config.heightUnit === 'ft' ? raw / 3.28084 : raw;
+                                    onChangeConfig({
+                                      roomDepthM: Number(
+                                        Math.max(minRoomSizeM, Math.min(MAX_ROOM_SIZE_M, meters)).toFixed(2)
+                                      ),
+                                    });
+                                  }
+                                }}
+                                onBlur={() => {
+                                  if (lengthDraft !== null) {
+                                    commitRoomDim('length', lengthDraft);
+                                    setLengthDraft(null);
+                                  }
+                                }}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter' && lengthDraft !== null) {
+                                    commitRoomDim('length', lengthDraft);
+                                    setLengthDraft(null);
+                                    (e.target as HTMLInputElement).blur();
+                                  }
                                 }}
                                 className={`w-full rounded-lg border px-2.5 py-1.5 pr-7 font-mono text-xs font-semibold tabular-nums outline-none ${inputGlass} ${
                                   isMyRoomReadOnly ? 'opacity-65 cursor-not-allowed' : ''
@@ -710,7 +821,9 @@ export function BottomControlDock({
                               value={Math.round(config.roomDepthM * 10)}
                               onChange={(e) => {
                                 if (isMyRoomReadOnly) return;
-                                onChangeConfig({ roomDepthM: Number(e.target.value) / 10 });
+                                setLengthDraft(null);
+                                const m = Math.min(MAX_ROOM_SIZE_M, Number(e.target.value) / 10);
+                                onChangeConfig({ roomDepthM: m });
                               }}
                               className={`axis-slider w-full ${isMyRoomReadOnly ? 'opacity-45 cursor-not-allowed' : ''}`}
                             />
@@ -718,7 +831,7 @@ export function BottomControlDock({
                         </div>
                         <div className={`flex items-center justify-between text-[10px] font-mono tabular-nums ${mutedText}`}>
                           <span>
-                            Max {MAX_ROOM_SIZE_M.toFixed(0)}m ({Math.round(MAX_ROOM_SIZE_M * 3.28084)} ft)
+                            Max {MAX_ROOM_SIZE_M.toFixed(1)}m ({Math.round(MAX_ROOM_SIZE_M * 3.28084)} ft)
                           </span>
                           <span data-testid="room-pole-capacity-label">
                             Fits up to {roomCapacity.maxPoles} {roomCapacity.maxPoles === 1 ? 'pole' : 'poles'} @{' '}
@@ -781,13 +894,40 @@ export function BottomControlDock({
                                 disabled={isMyRoomReadOnly}
                                 min={7}
                                 max={14}
-                                value={ceilingImperial.feet}
+                                value={ceilFtDraft !== null ? ceilFtDraft : ceilingImperial.feet}
                                 onChange={(e) => {
                                   if (isMyRoomReadOnly) return;
-                                  const ft = Math.max(7, Math.min(14, Number(e.target.value) || 7));
-                                  onChangeConfig({
-                                    ceilingHeightCm: feetAndInchesToCm(ft, ceilingImperial.inches),
-                                  });
+                                  const txt = e.target.value;
+                                  if (txt === '') {
+                                    setCeilFtDraft('');
+                                    return;
+                                  }
+                                  const raw = Math.round(Number(txt));
+                                  if (!Number.isFinite(raw)) return;
+                                  if (raw > 14) {
+                                    setCeilFtDraft(null);
+                                    onChangeConfig({ ceilingHeightCm: MAX_CEILING_HEIGHT_CM });
+                                    onNotify?.('Maximum X-POLE ceiling height is 14\'3" (4340 mm).', 'warning');
+                                    return;
+                                  }
+                                  setCeilFtDraft(txt);
+                                  if (raw >= 7) {
+                                    const cm = feetAndInchesToCm(raw, ceilingImperial.inches);
+                                    if (cm > MAX_CEILING_HEIGHT_CM) {
+                                      onNotify?.('Maximum X-POLE ceiling height is 14\'3" (4340 mm).', 'warning');
+                                    }
+                                    onChangeConfig({ ceilingHeightCm: cm });
+                                  }
+                                }}
+                                onBlur={() => {
+                                  if (ceilFtDraft !== null) {
+                                    const raw = Math.round(Number(ceilFtDraft));
+                                    if (Number.isFinite(raw) && raw < 7) {
+                                      onChangeConfig({ ceilingHeightCm: MIN_CEILING_HEIGHT_CM });
+                                      onNotify?.('Minimum X-POLE ceiling height is 7\'0" (2130 mm).', 'warning');
+                                    }
+                                    setCeilFtDraft(null);
+                                  }
                                 }}
                                 className={`w-full rounded-lg border px-2.5 py-1.5 pr-7 font-mono text-xs font-semibold tabular-nums outline-none ${inputGlass} ${
                                   isMyRoomReadOnly ? 'opacity-65 cursor-not-allowed' : ''
@@ -806,14 +946,40 @@ export function BottomControlDock({
                                 disabled={isMyRoomReadOnly}
                                 min={0}
                                 max={11}
-                                value={ceilingImperial.inches}
+                                value={ceilInDraft !== null ? ceilInDraft : ceilingImperial.inches}
                                 onChange={(e) => {
                                   if (isMyRoomReadOnly) return;
-                                  const inc = Math.max(0, Math.min(11, Number(e.target.value) || 0));
-                                  onChangeConfig({
-                                    ceilingHeightCm: feetAndInchesToCm(ceilingImperial.feet, inc),
-                                  });
+                                  const txt = e.target.value;
+                                  if (txt === '') {
+                                    setCeilInDraft('');
+                                    return;
+                                  }
+                                  const raw = Math.round(Number(txt));
+                                  if (!Number.isFinite(raw)) return;
+                                  if (raw > 11) {
+                                    setCeilInDraft(null);
+                                    const cm = feetAndInchesToCm(ceilingImperial.feet, 11);
+                                    onChangeConfig({ ceilingHeightCm: cm });
+                                    onNotify?.('Inches must be between 0 and 11.', 'warning');
+                                    return;
+                                  }
+                                  if (raw < 0) {
+                                    setCeilInDraft(null);
+                                    onChangeConfig({ ceilingHeightCm: feetAndInchesToCm(ceilingImperial.feet, 0) });
+                                    onNotify?.('Inches cannot be negative.', 'warning');
+                                    return;
+                                  }
+                                  setCeilInDraft(txt);
+                                  const cm = feetAndInchesToCm(ceilingImperial.feet, raw);
+                                  if (cm > MAX_CEILING_HEIGHT_CM) {
+                                    setCeilInDraft(null);
+                                    onChangeConfig({ ceilingHeightCm: MAX_CEILING_HEIGHT_CM });
+                                    onNotify?.('Maximum X-POLE ceiling height is 14\'3" (4340 mm).', 'warning');
+                                    return;
+                                  }
+                                  onChangeConfig({ ceilingHeightCm: cm });
                                 }}
+                                onBlur={() => setCeilInDraft(null)}
                                 className={`w-full rounded-lg border px-2.5 py-1.5 pr-7 font-mono text-xs font-semibold tabular-nums outline-none ${inputGlass} ${
                                   isMyRoomReadOnly ? 'opacity-65 cursor-not-allowed' : ''
                                 }`}
@@ -834,12 +1000,42 @@ export function BottomControlDock({
                               min={MIN_CEILING_HEIGHT_CM * 10}
                               max={MAX_CEILING_HEIGHT_CM * 10}
                               step={10}
-                              value={ceilingMm}
+                              value={ceilMmDraft !== null ? ceilMmDraft : ceilingMm}
                               onChange={(e) => {
                                 if (isMyRoomReadOnly) return;
-                                const rawMm = Number(e.target.value);
+                                const txt = e.target.value;
+                                if (txt === '') {
+                                  setCeilMmDraft('');
+                                  return;
+                                }
+                                const rawMm = Number(txt);
                                 if (!Number.isFinite(rawMm)) return;
-                                onChangeConfig({ ceilingHeightCm: Math.round(rawMm / 10) });
+                                if (rawMm > MAX_CEILING_HEIGHT_CM * 10) {
+                                  setCeilMmDraft(null);
+                                  onChangeConfig({ ceilingHeightCm: MAX_CEILING_HEIGHT_CM });
+                                  onNotify?.(
+                                    `Maximum X-POLE ceiling height is ${MAX_CEILING_HEIGHT_CM * 10} mm (14'3").`,
+                                    'warning'
+                                  );
+                                  return;
+                                }
+                                setCeilMmDraft(txt);
+                                if (rawMm >= MIN_CEILING_HEIGHT_CM * 10) {
+                                  onChangeConfig({ ceilingHeightCm: Math.round(rawMm / 10) });
+                                }
+                              }}
+                              onBlur={() => {
+                                if (ceilMmDraft !== null) {
+                                  const rawMm = Number(ceilMmDraft);
+                                  if (Number.isFinite(rawMm) && rawMm < MIN_CEILING_HEIGHT_CM * 10) {
+                                    onChangeConfig({ ceilingHeightCm: MIN_CEILING_HEIGHT_CM });
+                                    onNotify?.(
+                                      `Minimum X-POLE ceiling height is ${MIN_CEILING_HEIGHT_CM * 10} mm (7'0").`,
+                                      'warning'
+                                    );
+                                  }
+                                  setCeilMmDraft(null);
+                                }
                               }}
                               className={`w-full rounded-lg border px-2.5 py-1.5 pr-9 font-mono text-xs font-semibold tabular-nums outline-none ${inputGlass} ${
                                 isMyRoomReadOnly ? 'opacity-65 cursor-not-allowed' : ''
@@ -936,7 +1132,7 @@ export function BottomControlDock({
                           ))}
                         </div>
 
-                        {config.ceilingType === 'vaulted' ? (
+                        {config.ceilingType === 'vaulted' && (
                           <div className="flex items-center gap-2">
                             <span className={`text-[10.5px] shrink-0 ${mutedText}`}>Pitch</span>
                             <input
@@ -954,30 +1150,39 @@ export function BottomControlDock({
                               {config.vaultAngleDeg}°
                             </span>
                           </div>
-                        ) : (
-                          <div className="flex items-center gap-1.5">
+                        )}
+
+                        {(() => {
+                          const envOptions: [EnvironmentPreset, string][] = [
+                            ['studio', 'Studio'],
+                            ...(homeEligible ? ([['home', 'Home']] as [EnvironmentPreset, string][]) : []),
+                            ...(hasRoomReplica ? ([['replica', 'My Room']] as [EnvironmentPreset, string][]) : []),
+                          ];
+                          if (envOptions.length === 1) {
+                            return (
+                              <div
+                                data-testid="studio-only-env-note"
+                                className={`flex items-center justify-between rounded-lg border px-2.5 py-1 text-[10px] font-medium ${subCardGlass} ${mutedText}`}
+                              >
+                                <span className="font-semibold">Studio Environment</span>
+                                <span>&gt;25 ft / 5+ walls</span>
+                              </div>
+                            );
+                          }
+                          return (
                             <div
-                              className={`flex-1 grid gap-0.5 p-0.5 rounded-lg ${segTrack} ${
-                                hasRoomReplica ? 'grid-cols-3' : 'grid-cols-2'
+                              className={`grid gap-0.5 p-0.5 rounded-lg ${segTrack} ${
+                                envOptions.length === 3 ? 'grid-cols-3' : 'grid-cols-2'
                               }`}
                               role="group"
                               aria-label="Room backdrop environment"
+                              data-testid="environment-switcher"
                             >
-                              {(
-                                (hasRoomReplica
-                                  ? [
-                                      ['studio', 'Studio'],
-                                      ['home', 'Home'],
-                                      ['replica', 'My Room'],
-                                    ]
-                                  : [
-                                      ['studio', 'Studio'],
-                                      ['home', 'Home'],
-                                    ]) as [EnvironmentPreset, string][]
-                              ).map(([envId, label]) => (
+                              {envOptions.map(([envId, label]) => (
                                 <button
                                   key={envId}
                                   type="button"
+                                  data-testid={`env-${envId}-button`}
                                   onClick={() => onChangeConfig({ environment: envId })}
                                   aria-pressed={config.environment === envId}
                                   className={`py-1 text-[10.5px] font-semibold rounded-md transition-colors ${
@@ -988,37 +1193,8 @@ export function BottomControlDock({
                                 </button>
                               ))}
                             </div>
-                            <button
-                              type="button"
-                              onClick={onOpenRoomCapture}
-                              data-testid="room-tab-capture-button"
-                              title={`Capture photos for your ${roomReplicaWallCount}-wall room`}
-                              className={`px-2 py-1 rounded-lg border text-[10px] font-semibold inline-flex items-center gap-1 whitespace-nowrap shrink-0 ${glassBtnIdle}`}
-                            >
-                              <Scan className="w-3 h-3 shrink-0" aria-hidden="true" />
-                              <span>{hasRoomReplica && !hasGlbRoomReplica ? `${roomReplicaWallCount} Walls` : 'Capture'}</span>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={onTriggerImportGlb}
-                              disabled={isImportingGlb}
-                              data-testid="room-tab-import-glb-btn"
-                              title="Import a 3D Room (.glb / .gltf)"
-                              className={`px-2 py-1 rounded-lg border text-[10px] font-semibold inline-flex items-center gap-1 whitespace-nowrap shrink-0 ${
-                                config.environment === 'replica' && hasGlbRoomReplica
-                                  ? glassBtnActive
-                                  : glassBtnIdle
-                              }`}
-                            >
-                              {isImportingGlb ? (
-                                <Loader2 className="w-3 h-3 shrink-0 animate-spin" aria-hidden="true" />
-                              ) : (
-                                <Upload className="w-3 h-3 shrink-0" aria-hidden="true" />
-                              )}
-                              <span>GLB</span>
-                            </button>
-                          </div>
-                        )}
+                          );
+                        })()}
                       </div>
                     </div>
                   )}
@@ -1071,10 +1247,10 @@ export function BottomControlDock({
                           <button
                             type="button"
                             onClick={onAddPole}
-                            disabled={!canAddPole}
+                            aria-disabled={!canAddPole}
                             data-testid="add-pole-button"
                             className={`px-2 py-1 text-[11px] font-semibold rounded-lg border inline-flex items-center gap-1 whitespace-nowrap ${
-                              canAddPole ? glassBtnIdle : `opacity-45 cursor-not-allowed ${glassBtnIdle}`
+                              canAddPole ? glassBtnIdle : `opacity-55 ${glassBtnIdle}`
                             }`}
                           >
                             <Plus className="w-3 h-3" aria-hidden="true" />
@@ -1656,18 +1832,41 @@ export function BottomControlDock({
                               type="number"
                               min={MIN_CUSTOM_WALLS}
                               max={MAX_CUSTOM_WALLS}
-                              value={config.roomWallCount ?? 4}
+                              value={wallsDraft !== null ? wallsDraft : config.roomWallCount ?? 4}
                               onChange={(e) => {
-                                const raw = Math.round(Number(e.target.value));
+                                const txt = e.target.value;
+                                if (txt === '') {
+                                  setWallsDraft('');
+                                  return;
+                                }
+                                const raw = Math.round(Number(txt));
                                 if (!Number.isFinite(raw)) return;
-                                const clamped = Math.max(
-                                  MIN_CUSTOM_WALLS,
-                                  Math.min(MAX_CUSTOM_WALLS, raw)
-                                );
-                                onChangeRoomShape(
-                                  clamped === 4 ? 'rect-4' : 'custom',
-                                  clamped
-                                );
+                                if (raw > MAX_CUSTOM_WALLS) {
+                                  setWallsDraft(null);
+                                  onChangeRoomShape('custom', MAX_CUSTOM_WALLS);
+                                  onNotify?.(
+                                    `Maximum supported room shape is ${MAX_CUSTOM_WALLS} walls.`,
+                                    'warning'
+                                  );
+                                  return;
+                                }
+                                setWallsDraft(txt);
+                                if (raw >= MIN_CUSTOM_WALLS) {
+                                  onChangeRoomShape(raw === 4 ? 'rect-4' : 'custom', raw);
+                                }
+                              }}
+                              onBlur={() => {
+                                if (wallsDraft !== null) {
+                                  commitWallsCount(wallsDraft);
+                                  setWallsDraft(null);
+                                }
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter' && wallsDraft !== null) {
+                                  commitWallsCount(wallsDraft);
+                                  setWallsDraft(null);
+                                  (e.target as HTMLInputElement).blur();
+                                }
                               }}
                               className={`w-12 rounded-lg border px-1.5 py-0.5 text-center font-mono text-[11px] font-bold tabular-nums outline-none ${inputGlass}`}
                             />

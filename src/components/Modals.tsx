@@ -517,7 +517,7 @@ export function Modals({
             >
               <div className="flex flex-col items-center text-center space-y-2">
                 <img
-                  src="/assets/aistudio/logo-xpole-removebg-preview_fe7bd6d2.png"
+                  src="/assets/aistudio/logo-xpole__1__ae18a8c2.png"
                   alt="X-POLE"
                   className="h-7 w-auto object-contain"
                 />

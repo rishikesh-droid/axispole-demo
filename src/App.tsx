@@ -28,6 +28,7 @@ import {
   createInitialPoles,
   DEFAULT_CONFIG,
   isDarkLighting,
+  isHomeEnvironmentEligible,
   MAX_CEILING_HEIGHT_CM,
   MAX_ROOM_SIZE_M,
   MIN_CEILING_HEIGHT_CM,
@@ -72,6 +73,7 @@ import { Modals } from './components/Modals';
 import { ARMeasurementOverlay } from './components/ARMeasurementOverlay';
 import { RoomCaptureModal } from './components/RoomCaptureModal';
 import { InstallDemoVideoModal } from './components/InstallDemoVideoModal';
+import { ToastNotice, type ToastNoticeItem, type ToastTone } from './components/ToastNotice';
 import type { CadFormat } from './three/cadExporter';
 import {
   clearGlbRoomCache,
@@ -124,7 +126,27 @@ export default function App() {
   const [showReplicaDimensions, setShowReplicaDimensions] = useState(false);
   const [isImportingGlb, setIsImportingGlb] = useState(false);
   const [glbImportError, setGlbImportError] = useState<string | null>(null);
+  const [toast, setToast] = useState<ToastNoticeItem | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  const lastWarningToastAtRef = useRef<number>(0);
   const glbFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const showToast = useCallback((message: string, tone: ToastTone = 'info') => {
+    const now = Date.now();
+    if (tone === 'warning') {
+      lastWarningToastAtRef.current = now;
+    } else if (now - lastWarningToastAtRef.current < 400) {
+      return;
+    }
+    setToast({ id: now + Math.random(), message, tone });
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast(null);
+      toastTimerRef.current = null;
+    }, 3600);
+  }, []);
 
   // Separate Lightweight Multi-Wall Room Capture State (supports 1..8 photos in 4..8 walled rooms)
   const [captureRoomOpen, setCaptureRoomOpen] = useState(false);
@@ -305,9 +327,30 @@ export default function App() {
           nextPolygon = scalePolygonToDimensions(prev.roomPolygon, nextWidthM, nextDepthM);
         }
 
+        const nextWallCount = safePatch.roomWallCount ?? prev.roomWallCount ?? 4;
+        const candidateEnv = safePatch.environment ?? prev.environment;
+        const homeAllowed = isHomeEnvironmentEligible(
+          nextWidthM,
+          nextDepthM,
+          nextWallCount,
+          candidateEnv === 'replica' ? undefined : nextPolygon
+        );
+        const resolvedEnv =
+          candidateEnv === 'home' && !homeAllowed ? 'studio' : candidateEnv;
+
+        if (candidateEnv === 'home' && !homeAllowed) {
+          window.setTimeout(() => {
+            showToast(
+              'Switched to Studio view — Home view is for 4-wall rooms up to 25 ft.',
+              'info'
+            );
+          }, 0);
+        }
+
         const next: PoleRigConfig = {
           ...prev,
           ...safePatch,
+          environment: resolvedEnv,
           ceilingHeightCm: nextCeilingCm,
           enforceMinClearance: true,
           clearanceRadiusM: nextClearanceRadiusM,
@@ -359,7 +402,7 @@ export default function App() {
         return next;
       });
     },
-    [roomReplica]
+    [roomReplica, showToast]
   );
 
   const handleChangeRoomShape = useCallback(
@@ -370,11 +413,26 @@ export default function App() {
         Math.min(MAX_CUSTOM_WALLS, Math.round(wallCount))
       );
       setConfig((prev) => {
-        const nextEnv = prev.environment === 'replica' ? 'studio' : prev.environment;
         const isRect4 = preset === 'rect-4' && clampedWalls === 4;
         const generated = isRect4
           ? undefined
           : generateRoomPolygon(clampedWalls, prev.roomWidthM, prev.roomDepthM, preset);
+        const homeAllowed = isHomeEnvironmentEligible(
+          prev.roomWidthM,
+          prev.roomDepthM,
+          clampedWalls,
+          generated
+        );
+        const baseEnv = prev.environment === 'replica' ? 'studio' : prev.environment;
+        const nextEnv = baseEnv === 'home' && !homeAllowed ? 'studio' : baseEnv;
+        if (baseEnv === 'home' && !homeAllowed) {
+          window.setTimeout(() => {
+            showToast(
+              'Switched to Studio view — multi-wall rooms (5+ walls) use Studio view.',
+              'info'
+            );
+          }, 0);
+        }
         const next: PoleRigConfig = {
           ...prev,
           environment: nextEnv,
@@ -408,7 +466,7 @@ export default function App() {
         return next;
       });
     },
-    []
+    [showToast]
   );
 
   const handleUpdateRoomPolygon = useCallback(
@@ -434,9 +492,25 @@ export default function App() {
       );
 
       setConfig((prev) => {
+        const homeAllowed = isHomeEnvironmentEligible(
+          nextWidthM,
+          nextDepthM,
+          finalPoly.length,
+          finalPoly
+        );
+        const baseEnv = prev.environment === 'replica' ? 'studio' : prev.environment;
+        const nextEnv = baseEnv === 'home' && !homeAllowed ? 'studio' : baseEnv;
+        if (baseEnv === 'home' && !homeAllowed && commitRecenter) {
+          window.setTimeout(() => {
+            showToast(
+              'Switched to Studio view — custom or large rooms use Studio view.',
+              'info'
+            );
+          }, 0);
+        }
         const next: PoleRigConfig = {
           ...prev,
-          environment: prev.environment === 'replica' ? 'studio' : prev.environment,
+          environment: nextEnv,
           roomWallCount: finalPoly.length,
           roomShapePreset: 'custom',
           roomPolygon: finalPoly,
@@ -468,7 +542,7 @@ export default function App() {
         return next;
       });
     },
-    []
+    [showToast]
   );
 
   const handleChangePoleById = useCallback(
@@ -520,7 +594,13 @@ export default function App() {
         activeObstacles,
         config.environment === 'replica' ? undefined : config.roomPolygon
       );
-      if (!newPole) return;
+      if (!newPole) {
+        showToast(
+          `Room is full at ${Math.round(config.clearanceRadiusM * 3.28084)} ft clearance — enlarge room to add another pole.`,
+          'warning'
+        );
+        return;
+      }
       soundFx.playMetalSeat();
       setCompareMode(false);
       setPoles((prev) => [...prev, newPole]);
@@ -541,12 +621,16 @@ export default function App() {
       config.roomPolygon,
       activeObstacles,
       viewportMode,
+      showToast,
     ]
   );
 
   const handleRemovePoleById = useCallback(
     (poleId: string) => {
-      if (poles.length <= 1) return;
+      if (poles.length <= 1) {
+        showToast('At least one pole is required in the room.', 'info');
+        return;
+      }
       soundFx.playDetent();
       setPoles((prev) => {
         if (prev.length <= 1) return prev;
@@ -558,7 +642,7 @@ export default function App() {
         return renamed;
       });
     },
-    [poles.length, activePoleId]
+    [poles.length, activePoleId, showToast]
   );
 
   const handleRemoveActivePole = useCallback(() => {
@@ -872,6 +956,9 @@ export default function App() {
       if (streamRef.current) {
         streamRef.current.getTracks().forEach((t) => t.stop());
       }
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
       clearGlbRoomCache();
     };
   }, []);
@@ -1058,6 +1145,7 @@ export default function App() {
               onChangeRoomShape={handleChangeRoomShape}
               onUpdateRoomPolygon={handleUpdateRoomPolygon}
               onOpenContextMenu={setContextMenu}
+              onNotify={showToast}
               resetZoomSignal={floorPlanResetZoomSignal}
             />
           </div>
@@ -1160,6 +1248,7 @@ export default function App() {
           }}
           onFocusCamera={handleFocusCamera}
           onChangeRoomShape={handleChangeRoomShape}
+          onNotify={showToast}
           contextualStrip={
             <InspectorCallout
               config={activeRigConfig}
@@ -1329,6 +1418,19 @@ export default function App() {
         onChange={handleImportGlbChange}
         data-testid="import-glb-file-input"
         className="hidden"
+      />
+
+      {/* Lightweight Validation & Limit Toast Notification */}
+      <ToastNotice
+        toast={toast}
+        lighting={config.lighting}
+        onDismiss={() => {
+          setToast(null);
+          if (toastTimerRef.current !== null) {
+            window.clearTimeout(toastTimerRef.current);
+            toastTimerRef.current = null;
+          }
+        }}
       />
 
       {/* Non-blocking GLB Import Error Toast */}

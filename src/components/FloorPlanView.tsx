@@ -31,8 +31,10 @@ import {
   evaluateRoomPoleClearance,
   getWallClearanceMarginM,
   isDarkLighting,
+  MAX_ROOM_SIZE_M,
   POLE_FINISHES,
 } from '../utils/poleConfig';
+import type { ToastTone } from './ToastNotice';
 import {
   computeFloorPlanGridLines,
   computeFloorPlanRect,
@@ -71,6 +73,7 @@ interface FloorPlanViewProps {
   onChangeRoomShape: (preset: RoomShapePresetId, wallCount: number) => void;
   onUpdateRoomPolygon: (polygon: RoomPoint2D[], commitRecenter?: boolean) => void;
   onOpenContextMenu: (menu: PoleContextMenuState) => void;
+  onNotify?: (message: string, tone?: ToastTone) => void;
   resetZoomSignal?: number;
 }
 
@@ -89,6 +92,7 @@ export function FloorPlanView({
   onChangeRoomShape,
   onUpdateRoomPolygon,
   onOpenContextMenu,
+  onNotify,
   resetZoomSignal = 0,
 }: FloorPlanViewProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -96,6 +100,8 @@ export function FloorPlanView({
   const [viewportSize, setViewportSize] = useState({ width: 960, height: 740 });
   const [zoom, setZoom] = useState(1);
   const [unit, setUnit] = useState<FloorPlanUnit>('m');
+  const [wallsDraft, setWallsDraft] = useState<string | null>(null);
+  const dragLimitNotifiedRef = useRef(false);
   const [draggingPoleId, setDraggingPoleId] = useState<string | null>(null);
   const [hoveredPoleId, setHoveredPoleId] = useState<string | null>(null);
   const [draggingVertexIdx, setDraggingVertexIdx] = useState<number | null>(null);
@@ -240,10 +246,11 @@ export function FloorPlanView({
     [polygonScreenPts]
   );
 
-  const gridLines = useMemo(
-    () => computeFloorPlanGridLines(projRoomW, projRoomD, 0.5),
-    [projRoomW, projRoomD]
-  );
+  const gridLines = useMemo(() => {
+    const maxSpan = Math.max(projRoomW, projRoomD);
+    const stepM = maxSpan >= 20 ? 2.0 : maxSpan >= 10 ? 1.0 : 0.5;
+    return computeFloorPlanGridLines(projRoomW, projRoomD, stepM);
+  }, [projRoomW, projRoomD]);
 
   const activePole = useMemo(
     () => poles.find((p) => p.id === activePoleId) ?? poles[0],
@@ -485,6 +492,7 @@ export function FloorPlanView({
       startWorldX: startWorld.x,
       startWorldZ: startWorld.z,
     };
+    dragLimitNotifiedRef.current = false;
     setDraggingEdgeIdx(edgeIdx);
     soundFx.playDetent();
   };
@@ -506,8 +514,14 @@ export function FloorPlanView({
     if (!curWorld) return;
     const dx = curWorld.x - freeze.startWorldX;
     const dz = curWorld.z - freeze.startWorldZ;
-    const nextPoly = movePolygonEdge(freeze.originPoly, edgeIdx, dx, dz);
-    if (!nextPoly) return;
+    const nextPoly = movePolygonEdge(freeze.originPoly, edgeIdx, dx, dz, MAX_ROOM_SIZE_M);
+    if (!nextPoly) {
+      if (!dragLimitNotifiedRef.current) {
+        dragLimitNotifiedRef.current = true;
+        onNotify?.('Room walls must stay between 9.8 ft and 100 ft without overlapping.', 'warning');
+      }
+      return;
+    }
     freeze.latestPoly = nextPoly;
     onUpdateRoomPolygon(nextPoly, false);
   };
@@ -554,6 +568,7 @@ export function FloorPlanView({
       startWorldX: startWorld.x,
       startWorldZ: startWorld.z,
     };
+    dragLimitNotifiedRef.current = false;
     setDraggingVertexIdx(vertexIdx);
     soundFx.playDetent();
   };
@@ -577,9 +592,16 @@ export function FloorPlanView({
       freeze.originPoly,
       vertexIdx,
       curWorld.x,
-      curWorld.z
+      curWorld.z,
+      MAX_ROOM_SIZE_M
     );
-    if (!nextPoly) return;
+    if (!nextPoly) {
+      if (!dragLimitNotifiedRef.current) {
+        dragLimitNotifiedRef.current = true;
+        onNotify?.('Room corners must stay between 9.8 ft and 100 ft without overlapping.', 'warning');
+      }
+      return;
+    }
     freeze.latestPoly = nextPoly;
     onUpdateRoomPolygon(nextPoly, false);
   };
@@ -1388,12 +1410,35 @@ export function FloorPlanView({
             type="number"
             min={MIN_CUSTOM_WALLS}
             max={MAX_CUSTOM_WALLS}
-            value={currentWallCount}
+            value={wallsDraft !== null ? wallsDraft : currentWallCount}
             onChange={(e) => {
-              const raw = Math.round(Number(e.target.value));
+              const txt = e.target.value;
+              if (txt === '') {
+                setWallsDraft('');
+                return;
+              }
+              const raw = Math.round(Number(txt));
               if (!Number.isFinite(raw)) return;
-              const clamped = Math.max(MIN_CUSTOM_WALLS, Math.min(MAX_CUSTOM_WALLS, raw));
-              onChangeRoomShape(clamped === 4 ? 'rect-4' : 'custom', clamped);
+              if (raw > MAX_CUSTOM_WALLS) {
+                setWallsDraft(null);
+                onChangeRoomShape('custom', MAX_CUSTOM_WALLS);
+                onNotify?.(`Maximum supported room shape is ${MAX_CUSTOM_WALLS} walls.`, 'warning');
+                return;
+              }
+              setWallsDraft(txt);
+              if (raw >= MIN_CUSTOM_WALLS) {
+                onChangeRoomShape(raw === 4 ? 'rect-4' : 'custom', raw);
+              }
+            }}
+            onBlur={() => {
+              if (wallsDraft !== null) {
+                const raw = Math.round(Number(wallsDraft));
+                if (Number.isFinite(raw) && raw < MIN_CUSTOM_WALLS) {
+                  onChangeRoomShape('rect-4', MIN_CUSTOM_WALLS);
+                  onNotify?.(`Minimum room shape is ${MIN_CUSTOM_WALLS} walls.`, 'warning');
+                }
+                setWallsDraft(null);
+              }
             }}
             className={`w-11 rounded-lg border px-1 py-0.5 text-center font-mono text-[11px] font-bold tabular-nums outline-none ${
               isDark
@@ -1501,7 +1546,7 @@ export function FloorPlanView({
             <button
               type="button"
               onClick={onAddPole}
-              disabled={!canAddPole}
+              aria-disabled={!canAddPole}
               data-testid="floor-plan-add-pole"
               title={
                 canAddPole
@@ -1509,7 +1554,7 @@ export function FloorPlanView({
                   : `Room full — no open ${formatFloorPlanDim(wallMarginM, unit)} clearance slot left`
               }
               className={`min-h-[30px] px-2 sm:px-2.5 rounded-lg text-[11px] font-semibold inline-flex items-center gap-1 transition-colors whitespace-nowrap ${
-                canAddPole ? toolBtnHover : 'opacity-40'
+                canAddPole ? toolBtnHover : 'opacity-50'
               }`}
             >
               <Plus className="w-3.5 h-3.5" aria-hidden="true" />
@@ -1546,12 +1591,35 @@ export function FloorPlanView({
               type="number"
               min={MIN_CUSTOM_WALLS}
               max={MAX_CUSTOM_WALLS}
-              value={currentWallCount}
+              value={wallsDraft !== null ? wallsDraft : currentWallCount}
               onChange={(e) => {
-                const raw = Math.round(Number(e.target.value));
+                const txt = e.target.value;
+                if (txt === '') {
+                  setWallsDraft('');
+                  return;
+                }
+                const raw = Math.round(Number(txt));
                 if (!Number.isFinite(raw)) return;
-                const clamped = Math.max(MIN_CUSTOM_WALLS, Math.min(MAX_CUSTOM_WALLS, raw));
-                onChangeRoomShape(clamped === 4 ? 'rect-4' : 'custom', clamped);
+                if (raw > MAX_CUSTOM_WALLS) {
+                  setWallsDraft(null);
+                  onChangeRoomShape('custom', MAX_CUSTOM_WALLS);
+                  onNotify?.(`Maximum supported room shape is ${MAX_CUSTOM_WALLS} walls.`, 'warning');
+                  return;
+                }
+                setWallsDraft(txt);
+                if (raw >= MIN_CUSTOM_WALLS) {
+                  onChangeRoomShape(raw === 4 ? 'rect-4' : 'custom', raw);
+                }
+              }}
+              onBlur={() => {
+                if (wallsDraft !== null) {
+                  const raw = Math.round(Number(wallsDraft));
+                  if (Number.isFinite(raw) && raw < MIN_CUSTOM_WALLS) {
+                    onChangeRoomShape('rect-4', MIN_CUSTOM_WALLS);
+                    onNotify?.(`Minimum room shape is ${MIN_CUSTOM_WALLS} walls.`, 'warning');
+                  }
+                  setWallsDraft(null);
+                }
               }}
               className={`w-10 rounded-md border px-1 py-0.5 text-center font-mono text-[10px] font-bold shrink-0 outline-none ${
                 isDark

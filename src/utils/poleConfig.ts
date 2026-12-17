@@ -36,12 +36,33 @@ import {
 
 export const MIN_ROOM_SIZE_M = 3.0;
 export const DEV_MIN_ROOM_SIZE_M = 1.5;
-export const MAX_ROOM_SIZE_M = 20.0;
+/** Maximum studio room size: 100 ft × 100 ft (30.48 m × 30.48 m) */
+export const MAX_ROOM_SIZE_M = 30.48;
+/** Maximum room dimension eligible for Home residential view: 25 ft (7.62 m) */
+export const HOME_MAX_ROOM_SIZE_M = 7.62;
 /** Default minimum safe clearance radius: 6 ft (1.83 m) */
 export const MIN_WALL_CLEARANCE_M = 1.83;
 /** Physical flange margin for interior clamping when a room is smaller than X-POLE min clearance */
 export const DEV_MIN_WALL_CLEARANCE_M = 0.2;
 export const MAX_POLES_IN_STUDIO = 64;
+
+/**
+ * Returns true when the room is a residential-scale 4-wall room (<= 25 ft × 25 ft)
+ * eligible for the Home backdrop preset. Larger studios and multi-wall (>4) layouts
+ * automatically use the commercial Studio backdrop.
+ */
+export function isHomeEnvironmentEligible(
+  roomWidthM: number,
+  roomDepthM: number,
+  roomWallCount = 4,
+  roomPolygon?: RoomPoint2D[]
+): boolean {
+  if (roomWallCount > 4) return false;
+  if (roomWidthM > HOME_MAX_ROOM_SIZE_M + 0.01 || roomDepthM > HOME_MAX_ROOM_SIZE_M + 0.01) {
+    return false;
+  }
+  return isDefaultRectangularRoom(roomWidthM, roomDepthM, roomPolygon);
+}
 
 export interface ClearanceObstacle {
   x: number;
@@ -548,8 +569,28 @@ export const DEFAULT_CONFIG: PoleRigConfig = {
 };
 
 /**
+ * Computes odd-count architectural vaulted roof bays across room width so:
+ * - Compact/medium rooms (<= 6.8m / ~22ft) use a single continuous vaulted ceiling slope.
+ * - Large commercial studios (up to 30.48m / 100ft) use repeating odd-count pitched roof bays
+ *   (3, 5, or 7 bays) so x=0 is always centered at ceilingHeightM and the full roof pitch
+ *   stays architecturally authentic without collapsing flat or shooting unrealistically high.
+ */
+export function computeVaultBayLayout(
+  roomWidthM: number,
+  ceilingType: CeilingType
+): { bayCount: number; bayWidthM: number } {
+  const safeW = Math.max(1.5, roomWidthM);
+  if (ceilingType !== 'vaulted' || safeW <= 6.8) {
+    return { bayCount: 1, bayWidthM: safeW };
+  }
+  const bayCount = safeW <= 14.5 ? 3 : safeW <= 23.0 ? 5 : 7;
+  return { bayCount, bayWidthM: safeW / bayCount };
+}
+
+/**
  * Computes the effective visual/physical slope angle (radians) of a tilted/vaulted
- * room ceiling, clamped so the lower eave wall stays architecturally realistic (>= 1.68m).
+ * room ceiling, clamped per vaulted bay so the lower eave stays architecturally realistic (>= 1.68m)
+ * even in huge 100 ft studios.
  */
 export function computeEffectiveVaultRad(
   ceilingHeightM: number,
@@ -558,10 +599,35 @@ export function computeEffectiveVaultRad(
   vaultAngleDeg: number
 ): number {
   if (ceilingType !== 'vaulted') return 0;
+  const { bayWidthM } = computeVaultBayLayout(roomWidthM, ceilingType);
   const maxVisualRad = Math.atan(
-    Math.max(0.25, ceilingHeightM - 1.68) / Math.max(1.2, roomWidthM * 0.5)
+    Math.max(0.28, ceilingHeightM - 1.68) / Math.max(1.1, bayWidthM * 0.5)
   );
   return Math.min(maxVisualRad, (Math.max(4, vaultAngleDeg) * Math.PI) / 180);
+}
+
+/**
+ * Computes exact vaulted ceiling height (in meters) at any horizontal coordinate worldX,
+ * seamlessly supporting single-bay vaulted rooms and multi-bay vaulted commercial studios.
+ */
+export function computeVaultedCeilingHeightAtX(
+  ceilingHeightM: number,
+  roomWidthM: number,
+  ceilingType: CeilingType,
+  vaultAngleDeg: number,
+  worldX: number
+): number {
+  if (ceilingType !== 'vaulted') return ceilingHeightM;
+  const safeW = Math.max(1.5, roomWidthM);
+  const { bayCount, bayWidthM } = computeVaultBayLayout(safeW, ceilingType);
+  const vaultRad = computeEffectiveVaultRad(ceilingHeightM, safeW, ceilingType, vaultAngleDeg);
+  const halfW = safeW * 0.5;
+  const clampedX = Math.max(-halfW, Math.min(halfW, worldX));
+  const rawIdx = Math.floor((clampedX + halfW) / bayWidthM);
+  const bayIdx = Math.max(0, Math.min(bayCount - 1, rawIdx));
+  const bayCenterX = -halfW + (bayIdx + 0.5) * bayWidthM;
+  const localX = clampedX - bayCenterX;
+  return ceilingHeightM + localX * Math.tan(vaultRad);
 }
 
 /**
@@ -578,9 +644,8 @@ export function computeLocalCeilingHeightCm(
   const safeCeil = Math.round(ceilingHeightCm);
   if (ceilingType !== 'vaulted') return safeCeil;
   const H = safeCeil / 100;
-  const vaultRad = computeEffectiveVaultRad(H, roomWidthM, ceilingType, vaultAngleDeg);
-  const localM = H + poleX * Math.tan(vaultRad);
-  return Math.max(MIN_POLE_HEIGHT_CM, Math.round(localM * 100));
+  const localM = computeVaultedCeilingHeightAtX(H, roomWidthM, ceilingType, vaultAngleDeg, poleX);
+  return Math.max(MIN_POLE_HEIGHT_CM, Math.min(MAX_POLE_HEIGHT_CM, Math.round(localM * 100)));
 }
 
 export function clampPoleHeightCm(rawHeightCm: number, ceilingHeightCm: number): number {
@@ -1616,6 +1681,7 @@ export function computeFullRoomCamera(
   const H = ceilingHeightCm / 100;
   const span = Math.max(roomWidthM, roomDepthM);
   const multiBoost = hasMultiplePoles ? 0.55 : 0;
+  const largeStudioLift = span > 8.5 ? (span - 8.5) * 0.28 : 0;
 
   if (isPortraitMobile) {
     const dist = Math.max(7.2, span * 1.54 + H * 0.42 + multiBoost);
@@ -1623,7 +1689,7 @@ export function computeFullRoomCamera(
     return {
       pos: [
         Number((Math.sin(az) * dist).toFixed(3)),
-        Number((H * 0.56).toFixed(3)),
+        Number((H * 0.56 + largeStudioLift * 0.9).toFixed(3)),
         Number((Math.cos(az) * dist).toFixed(3)),
       ],
       target: [0, Number((H * 0.28).toFixed(3)), 0],
@@ -1635,7 +1701,7 @@ export function computeFullRoomCamera(
   return {
     pos: [
       Number((Math.sin(az) * dist).toFixed(3)),
-      Number((H * 0.58).toFixed(3)),
+      Number((H * 0.58 + largeStudioLift).toFixed(3)),
       Number((Math.cos(az) * dist).toFixed(3)),
     ],
     target: [0, Number((H * 0.22).toFixed(3)), 0],
@@ -1689,14 +1755,14 @@ export function computeInRoomOrbitPosition(
   const x = Math.max(xMin, Math.min(xMax, anchorX + dx * r));
   const z = Math.max(zMin, Math.min(zMax, anchorZ + dz * r));
 
-  // Respect vaulted roof eave height on the -X side so orbit never clips sloped soffit
-  const vaultRad = computeEffectiveVaultRad(
+  // Respect vaulted roof eave height so orbit never clips sloped soffit
+  const localCeilingY = computeVaultedCeilingHeightAtX(
     ceilingHeightM,
     roomWidthM,
     isVaulted ? 'vaulted' : 'flat',
-    vaultAngleDeg
+    vaultAngleDeg,
+    x
   );
-  const localCeilingY = ceilingHeightM + x * Math.tan(vaultRad);
   const yMin = 0.45;
   const yMax = Math.max(0.95, localCeilingY - 0.34);
   const rawY = ceilingHeightM * 0.45 + Math.sin(elapsedSec * 0.65) * 0.24;

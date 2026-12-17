@@ -64,13 +64,13 @@ export function TopBar({
       {/* Zone 1: Minimal Official X-POLE Transparent Logo */}
       <div className="flex items-center shrink-0">
         <img
-          src="/assets/aistudio/logo-xpole-removebg-preview_fe7bd6d2.png"
+          src="/assets/aistudio/logo-xpole__1__ae18a8c2.png"
           alt="X-POLE — Leaders in Pole & Aerial Fitness"
           referrerPolicy="no-referrer"
-          className={`h-5 sm:h-[26px] w-auto object-contain select-none transition-all duration-200 ${
+          className={`h-6 sm:h-7 w-auto object-contain select-none transition-all duration-200 ${
             isDark
-              ? 'brightness-[1.3] contrast-[1.08] drop-shadow-[0_0_1.5px_rgba(255,255,255,0.68)] drop-shadow-[0_2px_10px_rgba(167,139,250,0.35)]'
-              : 'drop-shadow-[0_1px_2px_rgba(255,255,255,0.55)]'
+              ? 'brightness-[1.32] contrast-[1.08] drop-shadow-[0_0_2px_rgba(255,255,255,0.75)] drop-shadow-[0_2px_10px_rgba(167,139,250,0.35)]'
+              : 'drop-shadow-[0_1px_2px_rgba(255,255,255,0.6)]'
           }`}
         />
       </div>

@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   clampPointInsidePolygon,
+  clipPolygonToXBand,
   computeMaxPolesForRoom,
   computePolygonAreaSqM,
   computePolygonBounds,
@@ -112,4 +113,32 @@ test('computeMaxPolesForRoom calculates exact capacity at X-POLE 6ft (1.83m) cle
   const oct = generateRoomPolygon(8, 10.0, 10.0, 'octagon-8');
   const octCap = computeMaxPolesForRoom(10.0, 10.0, 1.83, oct, 64);
   assert.ok(octCap.maxPoles >= 8 && octCap.maxPoles <= 16);
+
+  // 100ft × 100ft (30.48m × 30.48m) studio hits max capacity cleanly
+  const mega = computeMaxPolesForRoom(30.48, 30.48, 1.83, undefined, 64);
+  assert.equal(mega.maxPoles, 64);
 });
+
+test('movePolygonEdge supports stretching up to 100ft (30.48m) and clipPolygonToXBand slices multi-wall vaulted bays cleanly', () => {
+  const bigRect = generateRoomPolygon(4, 28.0, 28.0, 'rect-4');
+  const stretched = movePolygonEdge(bigRect, 1, 2.0, 0, 30.48);
+  assert.ok(stretched, 'Should allow stretching to 30.0m within 30.48m max');
+  const overMax = movePolygonEdge(bigRect, 1, 4.0, 0, 30.48);
+  assert.ok(overMax, 'Stretching against 100 ft limit should clamp smoothly');
+  const overBounds = computePolygonBounds(overMax);
+  assert.ok(overBounds.widthM <= 30.48 + 1e-3, `Clamped width ${overBounds.widthM} must not exceed 30.48m`);
+
+  // Clip an octagon across 3 equal X bands and verify sum of band areas equals total area
+  const oct = generateRoomPolygon(8, 12.0, 12.0, 'octagon-8');
+  const totalArea = computePolygonAreaSqM(oct);
+  const band1 = clipPolygonToXBand(oct, -6.0, -2.0);
+  const band2 = clipPolygonToXBand(oct, -2.0, 2.0);
+  const band3 = clipPolygonToXBand(oct, 2.0, 6.0);
+  assert.ok(band1.length >= 3 && band2.length >= 3 && band3.length >= 3);
+  const sumArea =
+    computePolygonAreaSqM(band1) +
+    computePolygonAreaSqM(band2) +
+    computePolygonAreaSqM(band3);
+  assert.ok(Math.abs(sumArea - totalArea) < 0.05, `Clipped bay sum (${sumArea}) should equal octagon area (${totalArea})`);
+});
+
