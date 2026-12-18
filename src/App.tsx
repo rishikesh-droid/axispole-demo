@@ -8,9 +8,11 @@ import type {
   ModalId,
   PoleClampResult,
   PoleContextMenuState,
+  PoleDistributionMode,
   PoleFinishId,
   PoleInstance,
   PoleRigConfig,
+  PoleSpec,
   ReplicaRenderMode,
   RoomPoint2D,
   RoomReplicaScene,
@@ -22,21 +24,28 @@ import type {
 } from './types/pole';
 import {
   ASSEMBLY_STEPS,
-  canFitAdditionalPole,
+  buildPolesFromSpecs,
   clampPoleHeightCm,
   clampPolePosition,
   createInitialPoles,
+  createInitialSpecs,
+  createNextSpec,
   DEFAULT_CONFIG,
+  FT_TO_M,
   isDarkLighting,
   isHomeEnvironmentEligible,
   MAX_CEILING_HEIGHT_CM,
+  MAX_POLE_HEIGHT_CM,
+  MAX_POLES_IN_STUDIO,
   MAX_ROOM_SIZE_M,
+  MAX_SPECS_IN_STUDIO,
   MIN_CEILING_HEIGHT_CM,
+  MIN_POLE_HEIGHT_CM,
   MIN_ROOM_SIZE_M,
   reconcilePolesForCeilingHeight,
-  tryCreateNextPoleInstance,
 } from './utils/poleConfig';
 import {
+  computeMaxPolesForRoom,
   computePolygonBounds,
   findDeepestInteriorPoint,
   generateRoomPolygon,
@@ -83,8 +92,12 @@ import {
 
 export default function App() {
   const [config, setConfig] = useState<PoleRigConfig>(DEFAULT_CONFIG);
+  const [specs, setSpecs] = useState<PoleSpec[]>(() =>
+    createInitialSpecs(DEFAULT_CONFIG.ceilingHeightCm)
+  );
+  const [activeSpecId, setActiveSpecId] = useState<string>('spec-1');
   const [poles, setPoles] = useState<PoleInstance[]>(() => createInitialPoles());
-  const [activePoleId, setActivePoleId] = useState<string>('pole-1');
+  const [activePoleId, setActivePoleId] = useState<string>('spec-1-u1');
 
   // Compare Mode, Floor Placement & Dynamic Camera State
   const [compareMode, setCompareMode] = useState(false);
@@ -249,28 +262,27 @@ export default function App() {
     [config.environment, roomReplica]
   );
 
-  const canAddPole = useMemo(
+  const roomCapacity = useMemo(
     () =>
-      canFitAdditionalPole(
-        poles,
+      computeMaxPolesForRoom(
         config.roomWidthM,
         config.roomDepthM,
-        config.mount,
-        true,
         config.clearanceRadiusM,
-        activeObstacles,
-        config.environment === 'replica' ? undefined : config.roomPolygon
+        config.environment === 'replica' ? undefined : config.roomPolygon,
+        MAX_POLES_IN_STUDIO
       ),
     [
-      poles,
       config.roomWidthM,
       config.roomDepthM,
-      config.mount,
       config.clearanceRadiusM,
-      activeObstacles,
       config.environment,
       config.roomPolygon,
     ]
+  );
+
+  const canAddPole = useMemo(
+    () => poles.length < Math.min(MAX_POLES_IN_STUDIO, Math.max(1, roomCapacity.maxPoles)),
+    [poles.length, roomCapacity.maxPoles]
   );
 
   const activeStepIndex = Math.min(
@@ -369,6 +381,25 @@ export default function App() {
         const needsCeilingSync =
           safePatch.ceilingHeightCm !== undefined && nextCeilingCm !== prev.ceilingHeightCm;
 
+        if (needsCeilingSync) {
+          const prevMaxPole = Math.min(Math.round(prev.ceilingHeightCm), MAX_POLE_HEIGHT_CM);
+          const nextMaxPole = Math.max(
+            MIN_POLE_HEIGHT_CM,
+            Math.min(Math.round(nextCeilingCm), MAX_POLE_HEIGHT_CM)
+          );
+          setSpecs((prevSpecs) =>
+            prevSpecs.map((s) => {
+              const wasFlush = s.heightCm >= prevMaxPole - 1;
+              return {
+                ...s,
+                heightCm: wasFlush
+                  ? nextMaxPole
+                  : clampPoleHeightCm(s.heightCm, nextCeilingCm),
+              };
+            })
+          );
+        }
+
         if (needsRoomClamp || needsCeilingSync) {
           const nextObstacles =
             next.environment === 'replica' && roomReplica ? roomReplica.objects : [];
@@ -378,21 +409,41 @@ export default function App() {
               : prevPoles;
 
             if (needsRoomClamp) {
+              // Repack poles cleanly for the new room size/clearance while respecting any manually dragged poles
+              const syncedSpecs = specs.map((s) => {
+                const match = updatedPoles.find((p) => p.specId === s.id);
+                return match ? { ...s, heightCm: match.heightCm } : s;
+              });
+              const repacked = buildPolesFromSpecs(
+                syncedSpecs,
+                next.roomWidthM,
+                next.roomDepthM,
+                next.clearanceRadiusM,
+                next.poleDistribution ?? 'spacious',
+                updatedPoles,
+                next.environment === 'replica' ? undefined : next.roomPolygon,
+                false,
+                nextObstacles
+              );
               const placed: PoleInstance[] = [];
-              for (const p of updatedPoles) {
-                const c = clampPolePosition(
-                  p.x,
-                  p.z,
-                  next.roomWidthM,
-                  next.roomDepthM,
-                  next.mount,
-                  placed,
-                  true,
-                  next.clearanceRadiusM,
-                  nextObstacles,
-                  next.environment === 'replica' ? undefined : next.roomPolygon
-                );
-                placed.push({ ...p, x: c.x, z: c.z });
+              for (const p of repacked) {
+                if (p.manual) {
+                  const c = clampPolePosition(
+                    p.x,
+                    p.z,
+                    next.roomWidthM,
+                    next.roomDepthM,
+                    next.mount,
+                    placed,
+                    true,
+                    next.clearanceRadiusM,
+                    nextObstacles,
+                    next.environment === 'replica' ? undefined : next.roomPolygon
+                  );
+                  placed.push({ ...p, x: c.x, z: c.z });
+                } else {
+                  placed.push(p);
+                }
               }
               updatedPoles = placed;
             }
@@ -402,7 +453,7 @@ export default function App() {
         return next;
       });
     },
-    [roomReplica, showToast]
+    [roomReplica, showToast, specs]
   );
 
   const handleChangeRoomShape = useCallback(
@@ -440,33 +491,23 @@ export default function App() {
           roomShapePreset: isRect4 ? 'rect-4' : preset,
           roomPolygon: generated,
         };
-        setPoles((prevPoles) => {
-          const placed: PoleInstance[] = [];
-          const deepAnchor = generated ? findDeepestInteriorPoint(generated) : null;
-          for (let idx = 0; idx < prevPoles.length; idx++) {
-            const p = prevPoles[idx];
-            const seedX = prevPoles.length === 1 && deepAnchor ? deepAnchor.x : p.x;
-            const seedZ = prevPoles.length === 1 && deepAnchor ? deepAnchor.z : p.z;
-            const c = clampPolePosition(
-              seedX,
-              seedZ,
-              next.roomWidthM,
-              next.roomDepthM,
-              next.mount,
-              placed,
-              true,
-              next.clearanceRadiusM,
-              [],
-              next.roomPolygon
-            );
-            placed.push({ ...p, x: c.x, z: c.z });
-          }
-          return placed;
-        });
+        setPoles((prevPoles) =>
+          buildPolesFromSpecs(
+            specs,
+            next.roomWidthM,
+            next.roomDepthM,
+            next.clearanceRadiusM,
+            next.poleDistribution ?? 'spacious',
+            prevPoles,
+            next.roomPolygon,
+            true,
+            []
+          )
+        );
         return next;
       });
     },
-    [showToast]
+    [showToast, specs]
   );
 
   const handleUpdateRoomPolygon = useCallback(
@@ -545,26 +586,73 @@ export default function App() {
     [showToast]
   );
 
+  const handleSelectPole = useCallback(
+    (poleId: string) => {
+      setActivePoleId(poleId);
+      setSelectedPart(null);
+      const found = poles.find((p) => p.id === poleId);
+      if (found?.specId) {
+        setActiveSpecId(found.specId);
+      }
+    },
+    [poles]
+  );
+
+  const handleSelectSpec = useCallback(
+    (specId: string) => {
+      soundFx.playDetent();
+      setActiveSpecId(specId);
+      setSelectedPart(null);
+      const firstOfSpec = poles.find((p) => p.specId === specId);
+      if (firstOfSpec) {
+        setActivePoleId(firstOfSpec.id);
+      }
+    },
+    [poles]
+  );
+
   const handleChangePoleById = useCallback(
     (poleId: string, patch: Partial<PoleInstance>) => {
       soundFx.playDetent();
       const lockPoleHeight = config.environment === 'replica' && Boolean(roomReplica);
+      const targetPole = poles.find((p) => p.id === poleId) ?? activePole;
+      const targetSpecId = targetPole?.specId;
+      const clampedHeight =
+        !lockPoleHeight && patch.heightCm !== undefined
+          ? clampPoleHeightCm(patch.heightCm, config.ceilingHeightCm)
+          : undefined;
+
+      if (targetSpecId) {
+        setSpecs((prevSpecs) =>
+          prevSpecs.map((s) => {
+            if (s.id !== targetSpecId) return s;
+            return {
+              ...s,
+              finish: patch.finish ?? s.finish,
+              powderTone: patch.powderTone ?? s.powderTone,
+              diameterMm: patch.diameterMm ?? s.diameterMm,
+              heightCm: clampedHeight ?? s.heightCm,
+              cushionPlacement: patch.cushionPlacement ?? s.cushionPlacement,
+              isSpinning: patch.isSpinning ?? s.isSpinning,
+              spinRpm: patch.spinRpm ?? s.spinRpm,
+            };
+          })
+        );
+      }
+
       setPoles((prev) =>
         prev.map((p) => {
-          if (p.id !== poleId) return p;
-          const nextHeight =
-            !lockPoleHeight && patch.heightCm !== undefined
-              ? clampPoleHeightCm(patch.heightCm, config.ceilingHeightCm)
-              : p.heightCm;
+          const matches = targetSpecId ? p.specId === targetSpecId : p.id === poleId;
+          if (!matches) return p;
           return {
             ...p,
             ...patch,
-            heightCm: nextHeight,
+            heightCm: clampedHeight ?? p.heightCm,
           };
         })
       );
     },
-    [config.ceilingHeightCm, config.environment, roomReplica]
+    [activePole, config.ceilingHeightCm, config.environment, poles, roomReplica]
   );
 
   const handleChangeActivePole = useCallback(
@@ -576,52 +664,225 @@ export default function App() {
 
   const handleApplyFinishToAll = useCallback((finish: PoleFinishId) => {
     soundFx.playDetent();
+    setSpecs((prev) => prev.map((s) => ({ ...s, finish })));
     setPoles((prev) => prev.map((p) => ({ ...p, finish })));
     setConfig((prev) => ({ ...prev, finish }));
   }, []);
 
-  const handleAddPole = useCallback(
-    (preferredPos?: { x: number; z: number }) => {
-      const newPole = tryCreateNextPoleInstance(
-        poles,
+  const handleChangeSpecQty = useCallback(
+    (specId: string, rawQty: number) => {
+      const maxRoomPoles = Math.min(MAX_POLES_IN_STUDIO, Math.max(1, roomCapacity.maxPoles));
+      const otherCount = specs
+        .filter((s) => s.id !== specId)
+        .reduce((acc, s) => acc + s.qty, 0);
+      const maxForSpec = Math.max(1, maxRoomPoles - otherCount);
+      const desired = Math.max(1, Math.round(rawQty));
+      const clamped = Math.min(maxForSpec, desired);
+
+      if (desired > maxForSpec) {
+        const reqFt = Math.round(config.clearanceRadiusM / FT_TO_M);
+        showToast(
+          `Max ${maxRoomPoles} pole${maxRoomPoles === 1 ? '' : 's'} fit in this room at ${reqFt} ft clearance.`,
+          'warning'
+        );
+      }
+
+      const currentSpec = specs.find((s) => s.id === specId);
+      if (!currentSpec || currentSpec.qty === clamped) return;
+
+      soundFx.playDetent();
+      setCompareMode(false);
+      const nextSpecs = specs.map((s) => (s.id === specId ? { ...s, qty: clamped } : s));
+      const nextPoles = buildPolesFromSpecs(
+        nextSpecs,
         config.roomWidthM,
         config.roomDepthM,
-        true,
-        config.ceilingHeightCm,
-        config.mount,
-        preferredPos,
         config.clearanceRadiusM,
-        activeObstacles,
-        config.environment === 'replica' ? undefined : config.roomPolygon
+        config.poleDistribution ?? 'spacious',
+        poles,
+        config.environment === 'replica' ? undefined : config.roomPolygon,
+        true,
+        activeObstacles
       );
-      if (!newPole) {
+      setSpecs(nextSpecs);
+      setPoles(nextPoles);
+      const firstOfSpec = nextPoles.find((p) => p.specId === specId);
+      if (firstOfSpec) setActivePoleId(firstOfSpec.id);
+    },
+    [
+      activeObstacles,
+      config.clearanceRadiusM,
+      config.environment,
+      config.poleDistribution,
+      config.roomDepthM,
+      config.roomPolygon,
+      config.roomWidthM,
+      poles,
+      roomCapacity.maxPoles,
+      showToast,
+      specs,
+    ]
+  );
+
+  const handleAddSpec = useCallback(() => {
+    const maxRoomPoles = Math.min(MAX_POLES_IN_STUDIO, Math.max(1, roomCapacity.maxPoles));
+    if (specs.length >= MAX_SPECS_IN_STUDIO) {
+      showToast(`Maximum ${MAX_SPECS_IN_STUDIO} pole specifications supported.`, 'warning');
+      return;
+    }
+    if (poles.length >= maxRoomPoles) {
+      const reqFt = Math.round(config.clearanceRadiusM / FT_TO_M);
+      showToast(
+        `Room is full (${maxRoomPoles} max at ${reqFt} ft clearance) — enlarge room or reduce another spec quantity.`,
+        'warning'
+      );
+      return;
+    }
+    soundFx.playMetalSeat();
+    setCompareMode(false);
+    const nextSpec = createNextSpec(specs, config.ceilingHeightCm);
+    const nextSpecs = [...specs, nextSpec];
+    const nextPoles = buildPolesFromSpecs(
+      nextSpecs,
+      config.roomWidthM,
+      config.roomDepthM,
+      config.clearanceRadiusM,
+      config.poleDistribution ?? 'spacious',
+      poles,
+      config.environment === 'replica' ? undefined : config.roomPolygon,
+      true,
+      activeObstacles
+    );
+    setSpecs(nextSpecs);
+    setPoles(nextPoles);
+    setActiveSpecId(nextSpec.id);
+    const firstNew = nextPoles.find((p) => p.specId === nextSpec.id);
+    if (firstNew) setActivePoleId(firstNew.id);
+  }, [
+    activeObstacles,
+    config.ceilingHeightCm,
+    config.clearanceRadiusM,
+    config.environment,
+    config.poleDistribution,
+    config.roomDepthM,
+    config.roomPolygon,
+    config.roomWidthM,
+    poles,
+    roomCapacity.maxPoles,
+    showToast,
+    specs,
+  ]);
+
+  const handleRemoveSpec = useCallback(
+    (specId: string) => {
+      if (specs.length <= 1) {
+        showToast('At least one pole specification is required.', 'info');
+        return;
+      }
+      soundFx.playDetent();
+      const nextSpecs = specs.filter((s) => s.id !== specId);
+      const nextPoles = buildPolesFromSpecs(
+        nextSpecs,
+        config.roomWidthM,
+        config.roomDepthM,
+        config.clearanceRadiusM,
+        config.poleDistribution ?? 'spacious',
+        poles,
+        config.environment === 'replica' ? undefined : config.roomPolygon,
+        true,
+        activeObstacles
+      );
+      setSpecs(nextSpecs);
+      setPoles(nextPoles);
+      setActiveSpecId(nextSpecs[0].id);
+      if (nextPoles[0]) setActivePoleId(nextPoles[0].id);
+    },
+    [
+      activeObstacles,
+      config.clearanceRadiusM,
+      config.environment,
+      config.poleDistribution,
+      config.roomDepthM,
+      config.roomPolygon,
+      config.roomWidthM,
+      poles,
+      showToast,
+      specs,
+    ]
+  );
+
+  const handleAddPole = useCallback(
+    (preferredPos?: { x: number; z: number }) => {
+      const targetSpec = specs.find((s) => s.id === activeSpecId) ?? specs[0];
+      if (!targetSpec) return;
+      const maxRoomPoles = Math.min(MAX_POLES_IN_STUDIO, Math.max(1, roomCapacity.maxPoles));
+      if (poles.length >= maxRoomPoles) {
+        const reqFt = Math.round(config.clearanceRadiusM / FT_TO_M);
         showToast(
-          `Room is full at ${Math.round(config.clearanceRadiusM * 3.28084)} ft clearance — enlarge room to add another pole.`,
+          `Room is full (${maxRoomPoles} max at ${reqFt} ft clearance) — enlarge room to add another pole.`,
           'warning'
         );
         return;
       }
       soundFx.playMetalSeat();
       setCompareMode(false);
-      setPoles((prev) => [...prev, newPole]);
-      setActivePoleId(newPole.id);
-      if (viewportMode === '3d') {
-        setMoveMode(true);
-        viewportRef.current?.focusCamera('full-rig');
-      }
+      const nextSpecs = specs.map((s) =>
+        s.id === targetSpec.id ? { ...s, qty: s.qty + 1 } : s
+      );
+      const nextPoles = buildPolesFromSpecs(
+        nextSpecs,
+        config.roomWidthM,
+        config.roomDepthM,
+        config.clearanceRadiusM,
+        config.poleDistribution ?? 'spacious',
+        poles,
+        config.environment === 'replica' ? undefined : config.roomPolygon,
+        !preferredPos,
+        activeObstacles
+      );
+      const newUnitIdx = targetSpec.qty + 1;
+      const finalPoles = preferredPos
+        ? nextPoles.map((p) => {
+            if (p.specId === targetSpec.id && p.specUnitIndex === newUnitIdx) {
+              const clamped = clampPolePosition(
+                preferredPos.x,
+                preferredPos.z,
+                config.roomWidthM,
+                config.roomDepthM,
+                config.mount,
+                poles,
+                true,
+                config.clearanceRadiusM,
+                activeObstacles,
+                config.environment === 'replica' ? undefined : config.roomPolygon
+              );
+              return { ...p, x: clamped.x, z: clamped.z, manual: true };
+            }
+            return p;
+          })
+        : nextPoles;
+
+      setSpecs(nextSpecs);
+      setPoles(finalPoles);
+      const added = finalPoles.find(
+        (p) => p.specId === targetSpec.id && p.specUnitIndex === newUnitIdx
+      );
+      if (added) setActivePoleId(added.id);
     },
     [
-      poles,
-      config.roomWidthM,
-      config.roomDepthM,
-      config.ceilingHeightCm,
-      config.mount,
+      activeObstacles,
+      activeSpecId,
       config.clearanceRadiusM,
       config.environment,
+      config.mount,
+      config.poleDistribution,
+      config.roomDepthM,
       config.roomPolygon,
-      activeObstacles,
-      viewportMode,
+      config.roomWidthM,
+      poles,
+      roomCapacity.maxPoles,
       showToast,
+      specs,
     ]
   );
 
@@ -631,18 +892,16 @@ export default function App() {
         showToast('At least one pole is required in the room.', 'info');
         return;
       }
-      soundFx.playDetent();
-      setPoles((prev) => {
-        if (prev.length <= 1) return prev;
-        const remaining = prev.filter((p) => p.id !== poleId);
-        const renamed = remaining.map((p, idx) => ({ ...p, label: `Pole ${idx + 1}` }));
-        if (activePoleId === poleId) {
-          setActivePoleId(renamed[0].id);
-        }
-        return renamed;
-      });
+      const target = poles.find((p) => p.id === poleId);
+      const targetSpec = specs.find((s) => s.id === target?.specId);
+      if (!targetSpec) return;
+      if (targetSpec.qty <= 1) {
+        handleRemoveSpec(targetSpec.id);
+      } else {
+        handleChangeSpecQty(targetSpec.id, targetSpec.qty - 1);
+      }
     },
-    [poles.length, activePoleId, showToast]
+    [handleChangeSpecQty, handleRemoveSpec, poles, showToast, specs]
   );
 
   const handleRemoveActivePole = useCallback(() => {
@@ -652,10 +911,72 @@ export default function App() {
   const handleMovePole = useCallback(
     (poleId: string, x: number, z: number, clamp: PoleClampResult) => {
       setLastClamp(clamp);
-      setPoles((prev) => prev.map((p) => (p.id === poleId ? { ...p, x, z } : p)));
+      setPoles((prev) => prev.map((p) => (p.id === poleId ? { ...p, x, z, manual: true } : p)));
     },
     []
   );
+
+  const handleChangeDistribution = useCallback(
+    (mode: PoleDistributionMode) => {
+      soundFx.playDetent();
+      setConfig((prev) => ({ ...prev, poleDistribution: mode }));
+      const repacked = buildPolesFromSpecs(
+        specs,
+        config.roomWidthM,
+        config.roomDepthM,
+        config.clearanceRadiusM,
+        mode,
+        poles,
+        config.environment === 'replica' ? undefined : config.roomPolygon,
+        true,
+        activeObstacles
+      );
+      setPoles(repacked);
+    },
+    [
+      activeObstacles,
+      config.clearanceRadiusM,
+      config.environment,
+      config.roomDepthM,
+      config.roomPolygon,
+      config.roomWidthM,
+      poles,
+      specs,
+    ]
+  );
+
+  const handleResetAll = useCallback(() => {
+    soundFx.playDetent();
+    clearGlbRoomCache();
+    setRoomReplica(null);
+    setGlbImportError(null);
+    setCapturedWallCount(4);
+    setCapturedWallPhotos({ back: null, right: null, front: null, left: null });
+    setCapturedWallOrientations({ back: null, right: null, front: null, left: null });
+    setCapturedWallQuads({ back: null, right: null, front: null, left: null });
+    setConfig(DEFAULT_CONFIG);
+    const freshSpecs = createInitialSpecs(DEFAULT_CONFIG.ceilingHeightCm);
+    const freshPoles = createInitialPoles();
+    setSpecs(freshSpecs);
+    setActiveSpecId(freshSpecs[0].id);
+    setPoles(freshPoles);
+    setActivePoleId(freshPoles[0].id);
+    setCompareMode(false);
+    setMoveMode(false);
+    setLastClamp(null);
+    setInstallDemoActive(false);
+    setPlaybackMode('idle');
+    setAssemblyProgress(1.0);
+    setExplodedFactor(0.0);
+    setHighlightFasteners(false);
+    setSelectedPart(null);
+    setCameraMotion('manual');
+    setViewportMode('3d');
+    setActiveTab('room');
+    setFloorPlanResetZoomSignal((n) => n + 1);
+    window.setTimeout(() => viewportRef.current?.focusCamera('full-rig'), 40);
+    showToast('Studio reset to default room.', 'info');
+  }, [showToast]);
 
   const handleCenterPoleById = useCallback(
     (poleId: string) => {
@@ -675,7 +996,7 @@ export default function App() {
           config.environment === 'replica' ? undefined : config.roomPolygon
         );
         setLastClamp(c);
-        return prev.map((p) => (p.id === poleId ? { ...p, x: c.x, z: c.z } : p));
+        return prev.map((p) => (p.id === poleId ? { ...p, x: c.x, z: c.z, manual: true } : p));
       });
     },
     [
@@ -1041,6 +1362,7 @@ export default function App() {
           setActiveTab('selection');
           setDockCollapsed(false);
         }}
+        onResetAll={handleResetAll}
       />
 
       {/* Live AR Camera Pass-Through Layer behind transparent 3D WebGL Canvas */}
@@ -1086,10 +1408,7 @@ export default function App() {
             config={activeRigConfig}
             poles={poles}
             activePoleId={activePole.id}
-            onSelectPole={(id) => {
-              setActivePoleId(id);
-              setSelectedPart(null);
-            }}
+            onSelectPole={handleSelectPole}
             onMovePole={handleMovePole}
             moveMode={moveMode}
             compareMode={compareMode}
@@ -1134,16 +1453,14 @@ export default function App() {
               canAddPole={canAddPole}
               roomReplica={roomReplica}
               showInferredObjects={showInferredObjects}
-              onSelectPole={(id) => {
-                setActivePoleId(id);
-                setSelectedPart(null);
-              }}
+              onSelectPole={handleSelectPole}
               onMovePole={handleMovePole}
               onCenterActivePole={handleCenterActivePole}
               onAddPole={() => handleAddPole()}
               onChangeLighting={(lighting) => handleChangeConfig({ lighting })}
               onChangeRoomShape={handleChangeRoomShape}
               onUpdateRoomPolygon={handleUpdateRoomPolygon}
+              onChangeDistribution={handleChangeDistribution}
               onOpenContextMenu={setContextMenu}
               onNotify={showToast}
               resetZoomSignal={floorPlanResetZoomSignal}
@@ -1191,13 +1508,18 @@ export default function App() {
           config={activeRigConfig}
           poles={poles}
           activePole={activePole}
+          specs={specs}
+          activeSpecId={activeSpecId}
           quote={quote}
           canAddPole={canAddPole}
           onSelectPole={(id) => {
             soundFx.playDetent();
-            setActivePoleId(id);
-            setSelectedPart(null);
+            handleSelectPole(id);
           }}
+          onSelectSpec={handleSelectSpec}
+          onAddSpec={handleAddSpec}
+          onRemoveSpec={handleRemoveSpec}
+          onChangeSpecQty={handleChangeSpecQty}
           onAddPole={() => handleAddPole()}
           onRemoveActivePole={handleRemoveActivePole}
           onCenterActivePole={handleCenterActivePole}
@@ -1468,6 +1790,10 @@ export default function App() {
         onClose={() => setCaptureRoomOpen(false)}
         onGenerateRoom={handleApplyFourWallRoom}
         onTriggerImportGlb={handleTriggerImportGlb}
+        onLaunchLiveAr={() => {
+          setCaptureRoomOpen(false);
+          startArCamera();
+        }}
       />
 
       {/* Official X-POLE Installation Demo Video Modal */}

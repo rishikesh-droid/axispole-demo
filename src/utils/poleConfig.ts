@@ -15,10 +15,12 @@ import type {
   LightingPreset,
   PoleClampResult,
   PoleDiameterMm,
+  PoleDistributionMode,
   PoleFinishId,
   PoleFinishSpec,
   PoleInstance,
   PoleRigConfig,
+  PoleSpec,
 } from '../types/pole';
 
 import {
@@ -29,22 +31,46 @@ import {
 import type { RoomPoint2D } from '../types/pole';
 import {
   clampPointInsidePolygon,
+  computePolygonBounds,
   distanceToPolygonEdges,
+  findDeepestInteriorPoint,
   isDefaultRectangularRoom,
   isPointInsidePolygon,
+  signedDistanceInsidePolygon,
 } from './roomPolygon';
 
+/** Exact imperial-to-metric factor (1 ft = 0.3048 m) */
+export const FT_TO_M = 0.3048;
 export const MIN_ROOM_SIZE_M = 3.0;
 export const DEV_MIN_ROOM_SIZE_M = 1.5;
 /** Maximum studio room size: 100 ft × 100 ft (30.48 m × 30.48 m) */
 export const MAX_ROOM_SIZE_M = 30.48;
 /** Maximum room dimension eligible for Home residential view: 25 ft (7.62 m) */
 export const HOME_MAX_ROOM_SIZE_M = 7.62;
-/** Default minimum safe clearance radius: 6 ft (1.83 m) */
-export const MIN_WALL_CLEARANCE_M = 1.83;
+/** Official X-POLE minimum clearance zone diameter & center-to-center spacing: 6 ft (1.8288 m) */
+export const MIN_WALL_CLEARANCE_M = 6 * FT_TO_M; // 1.8288 m
 /** Physical flange margin for interior clamping when a room is smaller than X-POLE min clearance */
 export const DEV_MIN_WALL_CLEARANCE_M = 0.2;
-export const MAX_POLES_IN_STUDIO = 64;
+export const MAX_POLES_IN_STUDIO = 100;
+export const MAX_SPECS_IN_STUDIO = 6;
+
+/** Distinct high-contrast ring highlight colors for Specifications S1..S6 */
+export const SPEC_COLOR_PALETTE: string[] = [
+  '#6d28d9', // S1: X-POLE Violet
+  '#059669', // S2: Emerald
+  '#d97706', // S3: Amber
+  '#0284c7', // S4: Sky Blue
+  '#e11d48', // S5: Rose
+  '#0d9488', // S6: Teal
+];
+
+/**
+ * Official X-POLE visual clearance ring radius = clearance / 2.
+ * For 6 ft (1.8288 m) clearance, the circle radius is 3 ft (0.9144 m) and diameter is 6 ft (1.8288 m).
+ */
+export function getClearanceRingRadiusM(clearanceM = MIN_WALL_CLEARANCE_M): number {
+  return Math.max(0.25, clearanceM * 0.5);
+}
 
 /**
  * Returns true when the room is a residential-scale 4-wall room (<= 25 ft × 25 ft)
@@ -559,13 +585,14 @@ export const DEFAULT_CONFIG: PoleRigConfig = {
   roomDepthM: 5.2,
   showClearanceRing: true,
   enforceMinClearance: true,
-  clearanceRadiusM: 1.83,
+  clearanceRadiusM: MIN_WALL_CLEARANCE_M,
   vaultAngleDeg: 22,
   priceTier: 'retail',
   heightUnit: 'ft',
   roomWallCount: 4,
   roomShapePreset: 'rect-4',
   roomPolygon: undefined,
+  poleDistribution: 'spacious',
 };
 
 /**
@@ -694,22 +721,294 @@ export function reconcilePolesForCeilingHeight(
   });
 }
 
-export function createInitialPoles(): PoleInstance[] {
+export function createInitialSpecs(
+  ceilingHeightCm = DEFAULT_CONFIG.ceilingHeightCm
+): PoleSpec[] {
   return [
     {
-      id: 'pole-1',
-      label: 'Pole 1',
+      id: 'spec-1',
+      code: 'S1',
+      colorHex: SPEC_COLOR_PALETTE[0],
       finish: 'chrome',
       powderTone: 'black',
       diameterMm: 45,
-      heightCm: clampPoleHeightCm(DEFAULT_CONFIG.ceilingHeightCm, DEFAULT_CONFIG.ceilingHeightCm),
+      heightCm: clampPoleHeightCm(ceilingHeightCm, ceilingHeightCm),
       cushionPlacement: 'top',
       isSpinning: true,
       spinRpm: 18,
-      x: 0,
-      z: 0,
+      qty: 1,
     },
   ];
+}
+
+export function createNextSpec(
+  existingSpecs: PoleSpec[],
+  ceilingHeightCm = DEFAULT_CONFIG.ceilingHeightCm
+): PoleSpec {
+  const usedNums = new Set(
+    existingSpecs.map((s) => Number(s.code.replace(/^S/i, '')) || 0)
+  );
+  let nextNum = 1;
+  while (usedNums.has(nextNum)) nextNum++;
+  const colorHex = SPEC_COLOR_PALETTE[(nextNum - 1) % SPEC_COLOR_PALETTE.length];
+
+  const finishCycle: PoleFinishId[] = ['chrome', 'stainless', 'brass', 'powder', 'silicone'];
+  const usedFinishes = new Set(existingSpecs.map((s) => s.finish));
+  const nextFinish =
+    finishCycle.find((f) => !usedFinishes.has(f)) ??
+    finishCycle[existingSpecs.length % finishCycle.length];
+
+  return {
+    id: `spec-${Date.now().toString(36)}-${nextNum}`,
+    code: `S${nextNum}`,
+    colorHex,
+    finish: nextFinish,
+    powderTone: 'black',
+    diameterMm: 45,
+    heightCm: clampPoleHeightCm(ceilingHeightCm, ceilingHeightCm),
+    cushionPlacement: 'top',
+    isSpinning: true,
+    spinRpm: 16,
+    qty: 1,
+  };
+}
+
+/**
+ * Generates ordered (x, z) floor slots for `totalCount` poles in either:
+ * - 'compact': tight center-packed grid at exact `clearanceM` spacing (rings touch tangentially)
+ * - 'spacious': evenly distributed across room width & depth with equal breathing gaps
+ * Supports both rectangular rooms and custom 5–10 wall room polygons.
+ */
+export function computePoleDistributionSlots(
+  totalCount: number,
+  roomWidthM: number,
+  roomDepthM: number,
+  clearanceM = MIN_WALL_CLEARANCE_M,
+  distribution: PoleDistributionMode = 'spacious',
+  roomPolygon?: RoomPoint2D[],
+  obstacles: ClearanceObstacle[] = []
+): { x: number; z: number }[] {
+  if (totalCount <= 0) return [];
+  const safeC = Math.max(0.5, clearanceM);
+  const ringR = getClearanceRingRadiusM(safeC);
+  const useCustomPoly =
+    Boolean(roomPolygon && roomPolygon.length >= 4) &&
+    !isDefaultRectangularRoom(roomWidthM, roomDepthM, roomPolygon);
+
+  if (!useCustomPoly) {
+    if (totalCount === 1) {
+      return [{ x: 0, z: 0 }];
+    }
+
+    const spanW = Math.max(0, roomWidthM - safeC * 2);
+    const spanD = Math.max(0, roomDepthM - safeC * 2);
+    const maxCols = Math.max(1, Math.floor((spanW + 0.015) / safeC) + 1);
+    const maxRows = Math.max(1, Math.floor((spanD + 0.015) / safeC) + 1);
+    const targetAspect = roomWidthM / Math.max(0.5, roomDepthM);
+
+    let bestCols = Math.min(maxCols, Math.ceil(Math.sqrt(totalCount * targetAspect)));
+    let bestRows = Math.min(maxRows, Math.ceil(totalCount / Math.max(1, bestCols)));
+    let bestScore = Infinity;
+
+    for (let c = 1; c <= maxCols; c++) {
+      for (let r = 1; r <= maxRows; r++) {
+        if (c * r < totalCount) continue;
+        const waste = c * r - totalCount;
+        const aspectDiff = Math.abs(c / r - targetAspect);
+        const score = waste * 1.4 + aspectDiff * 2.2;
+        if (score < bestScore) {
+          bestScore = score;
+          bestCols = c;
+          bestRows = r;
+        }
+      }
+    }
+
+    // Fallback if totalCount slightly exceeds strict orthogonal grid
+    if (bestCols * bestRows < totalCount) {
+      bestCols = Math.max(1, Math.ceil(Math.sqrt(totalCount * targetAspect)));
+      bestRows = Math.max(1, Math.ceil(totalCount / bestCols));
+    }
+
+    const computeAxisCoords = (count: number, roomLen: number): number[] => {
+      if (count <= 1) return [0];
+      const maxPos = Math.max(0, roomLen * 0.5 - ringR);
+      if (distribution === 'spacious') {
+        const extraGap = (roomLen - count * safeC) / (count + 1);
+        if (extraGap >= -0.015) {
+          const safeGap = Math.max(0, extraGap);
+          return Array.from({ length: count }, (_, idx) =>
+            Number(
+              Math.max(
+                -maxPos,
+                Math.min(maxPos, -roomLen * 0.5 + safeGap + ringR + idx * (safeC + safeGap))
+              ).toFixed(3)
+            )
+          );
+        }
+      }
+      // Compact: tightly packed at exact clearanceM center-to-center, centered in room
+      const totalSpan = (count - 1) * safeC;
+      const step = totalSpan > maxPos * 2 && maxPos > 0 ? (maxPos * 2) / (count - 1) : safeC;
+      const effSpan = (count - 1) * step;
+      return Array.from({ length: count }, (_, idx) =>
+        Number((-effSpan * 0.5 + idx * step).toFixed(3))
+      );
+    };
+
+    const xs = computeAxisCoords(bestCols, roomWidthM);
+    const zs = computeAxisCoords(bestRows, roomDepthM);
+
+    // Column-major top-to-bottom ordering matches X-POLE S1-1..S1-4 col 1, S1-5..S1-8 col 2
+    const slots: { x: number; z: number }[] = [];
+    for (let c = 0; c < bestCols && slots.length < totalCount; c++) {
+      for (let r = 0; r < bestRows && slots.length < totalCount; r++) {
+        slots.push({ x: xs[c], z: zs[r] });
+      }
+    }
+    return slots;
+  }
+
+  // Custom 5–10 wall polygon layout
+  const poly = roomPolygon!;
+  const deepest = findDeepestInteriorPoint(poly);
+  if (totalCount === 1) {
+    return [{ x: Number(deepest.x.toFixed(3)), z: Number(deepest.z.toFixed(3)) }];
+  }
+
+  const bounds = computePolygonBounds(poly);
+  const step = distribution === 'spacious' ? safeC * 1.18 : safeC;
+  const wallPad = ringR;
+
+  const collectCandidates = (spacing: number, minEdge: number): { x: number; z: number }[] => {
+    const pts: { x: number; z: number }[] = [];
+    const spanX = Math.max(0, bounds.widthM - minEdge * 2);
+    const spanZ = Math.max(0, bounds.depthM - minEdge * 2);
+    const nx = Math.max(1, Math.floor((spanX + 0.015) / spacing) + 1);
+    const nz = Math.max(1, Math.floor((spanZ + 0.015) / spacing) + 1);
+    const startX = bounds.centerX - ((nx - 1) * spacing) * 0.5;
+    const startZ = bounds.centerZ - ((nz - 1) * spacing) * 0.5;
+    for (let c = 0; c < nx; c++) {
+      for (let r = 0; r < nz; r++) {
+        const px = Number((startX + c * spacing).toFixed(3));
+        const pz = Number((startZ + r * spacing).toFixed(3));
+        if (signedDistanceInsidePolygon(px, pz, poly) >= minEdge - 0.015) {
+          const blocked = obstacles.some((o) => distanceToObstacleM(px, pz, o) < ringR - 0.01);
+          if (!blocked) pts.push({ x: px, z: pz });
+        }
+      }
+    }
+    return pts;
+  };
+
+  let candidates = collectCandidates(step, wallPad);
+  if (candidates.length < totalCount && distribution === 'spacious') {
+    candidates = collectCandidates(safeC, wallPad);
+  }
+  if (candidates.length < totalCount) {
+    candidates = collectCandidates(safeC, 0.35);
+  }
+
+  // Sort compact from polygon center outward; spacious by column-major sweep
+  if (distribution === 'compact') {
+    candidates.sort(
+      (a, b) =>
+        Math.hypot(a.x - deepest.x, a.z - deepest.z) -
+        Math.hypot(b.x - deepest.x, b.z - deepest.z)
+    );
+  } else {
+    candidates.sort((a, b) => (Math.abs(a.x - b.x) > 0.15 ? a.x - b.x : a.z - b.z));
+  }
+
+  const chosen = candidates.slice(0, totalCount);
+  while (chosen.length < totalCount) {
+    chosen.push({ x: Number(deepest.x.toFixed(3)), z: Number(deepest.z.toFixed(3)) });
+  }
+  return chosen;
+}
+
+/**
+ * Rebuilds the complete PoleInstance array from PoleSpecs (S1..S6), preserving
+ * manual dragged positions when `forceRepack` is false and repacking cleanly
+ * when distribution mode, room size, or quantities change.
+ */
+export function buildPolesFromSpecs(
+  specs: PoleSpec[],
+  roomWidthM: number,
+  roomDepthM: number,
+  clearanceM = MIN_WALL_CLEARANCE_M,
+  distribution: PoleDistributionMode = 'spacious',
+  existingPoles: PoleInstance[] = [],
+  roomPolygon?: RoomPoint2D[],
+  forceRepack = false,
+  obstacles: ClearanceObstacle[] = []
+): PoleInstance[] {
+  const totalCount = specs.reduce((sum, s) => sum + Math.max(0, Math.round(s.qty)), 0);
+  const slots = computePoleDistributionSlots(
+    totalCount,
+    roomWidthM,
+    roomDepthM,
+    clearanceM,
+    distribution,
+    roomPolygon,
+    obstacles
+  );
+
+  // Index existing manual poles by specId + unitIndex
+  const existingByKey = new Map<string, PoleInstance>();
+  for (const p of existingPoles) {
+    if (p.specId && p.specUnitIndex) {
+      existingByKey.set(`${p.specId}#${p.specUnitIndex}`, p);
+    }
+  }
+
+  const result: PoleInstance[] = [];
+  let slotIdx = 0;
+  for (const spec of specs) {
+    const qty = Math.max(0, Math.round(spec.qty));
+    for (let u = 1; u <= qty; u++) {
+      const key = `${spec.id}#${u}`;
+      const prev = existingByKey.get(key);
+      const slot = slots[slotIdx] ?? { x: 0, z: 0 };
+      slotIdx++;
+
+      const keepManual = !forceRepack && Boolean(prev?.manual);
+      const displayCode = `${spec.code}-${u}`;
+      result.push({
+        id: prev?.id ?? `${spec.id}-u${u}`,
+        label: displayCode,
+        finish: spec.finish,
+        powderTone: spec.powderTone ?? 'black',
+        diameterMm: spec.diameterMm,
+        heightCm: spec.heightCm,
+        cushionPlacement: spec.cushionPlacement,
+        isSpinning: spec.isSpinning,
+        spinRpm: spec.spinRpm,
+        x: keepManual && prev ? prev.x : slot.x,
+        z: keepManual && prev ? prev.z : slot.z,
+        specId: spec.id,
+        specCode: spec.code,
+        specUnitIndex: u,
+        displayCode,
+        specColorHex: spec.colorHex,
+        manual: keepManual,
+      });
+    }
+  }
+  return result;
+}
+
+export function createInitialPoles(): PoleInstance[] {
+  return buildPolesFromSpecs(
+    createInitialSpecs(DEFAULT_CONFIG.ceilingHeightCm),
+    DEFAULT_CONFIG.roomWidthM,
+    DEFAULT_CONFIG.roomDepthM,
+    DEFAULT_CONFIG.clearanceRadiusM,
+    DEFAULT_CONFIG.poleDistribution ?? 'spacious',
+    [],
+    undefined,
+    true
+  );
 }
 
 export function getMinRoomSizeM(enforceMinClearance = true): number {
@@ -722,7 +1021,7 @@ export function getWallClearanceMarginM(
   clearanceRadiusM = MIN_WALL_CLEARANCE_M
 ): number {
   return enforceMinClearance
-    ? Math.max(DEV_MIN_WALL_CLEARANCE_M, clearanceRadiusM)
+    ? Math.max(DEV_MIN_WALL_CLEARANCE_M, getClearanceRingRadiusM(clearanceRadiusM))
     : DEV_MIN_WALL_CLEARANCE_M;
 }
 
@@ -932,7 +1231,7 @@ export function isPositionValidForNewPole(
   }
 
   if (enforceMinClearance && obstacles.length > 0) {
-    const minObjDist = Math.max(DEV_MIN_WALL_CLEARANCE_M, clearanceRadiusM);
+    const minObjDist = Math.max(DEV_MIN_WALL_CLEARANCE_M, getClearanceRingRadiusM(clearanceRadiusM));
     if (!obstacles.every((obs) => distanceToObstacleM(x, z, obs) >= minObjDist - 1e-3)) {
       return false;
     }
@@ -1581,7 +1880,8 @@ export function evaluateRoomPoleClearance(
   roomPolygon?: RoomPoint2D[],
   obstacles: ClearanceObstacle[] = []
 ): RoomPoleClearanceEvaluation {
-  const reqR = Math.max(MIN_WALL_CLEARANCE_M, clearanceRadiusM);
+  const reqClearanceM = Math.max(MIN_WALL_CLEARANCE_M, clearanceRadiusM);
+  const ringR = getClearanceRingRadiusM(reqClearanceM);
   const useCustomPoly =
     Boolean(roomPolygon && roomPolygon.length >= 4) &&
     !isDefaultRectangularRoom(roomWidthM, roomDepthM, roomPolygon);
@@ -1595,13 +1895,14 @@ export function evaluateRoomPoleClearance(
   let poleViolation = false;
   let obstacleViolation = false;
 
-  if (!useCustomPoly && (halfW < reqR - 1e-3 || halfD < reqR - 1e-3)) {
+  // Minimum single-pole studio room requires width & depth >= 2 * clearance (12 ft for 6 ft clearance)
+  if (!useCustomPoly && (roomWidthM < reqClearanceM * 2 - 0.02 || roomDepthM < reqClearanceM * 2 - 0.02)) {
     roomTooSmall = true;
   }
 
   for (let i = 0; i < poles.length; i++) {
     const p = poles[i];
-    let bad = false;
+    let bad = roomTooSmall;
 
     const wallDist =
       useCustomPoly && roomPolygon
@@ -1615,21 +1916,21 @@ export function evaluateRoomPoleClearance(
 
     if (wallDist < minWallDistM) minWallDistM = wallDist;
 
-    if (wallDist < reqR - 1e-2) {
+    if (wallDist < ringR - 0.01) {
       bad = true;
       wallViolation = true;
     }
 
     for (let j = 0; j < poles.length; j++) {
       if (i === j) continue;
-      if (Math.hypot(p.x - poles[j].x, p.z - poles[j].z) < reqR - 1e-2) {
+      if (Math.hypot(p.x - poles[j].x, p.z - poles[j].z) < reqClearanceM - 0.015) {
         bad = true;
         poleViolation = true;
       }
     }
 
     for (const obs of obstacles) {
-      if (distanceToObstacleM(p.x, p.z, obs) < reqR - 1e-2) {
+      if (distanceToObstacleM(p.x, p.z, obs) < ringR - 0.01) {
         bad = true;
         obstacleViolation = true;
       }
@@ -1639,24 +1940,25 @@ export function evaluateRoomPoleClearance(
   }
 
   const hasViolation = violated.length > 0 || roomTooSmall;
-  const reqFt = Math.round(reqR * 3.28084);
+  const reqFt = Math.round(reqClearanceM / FT_TO_M);
+  const minRoomFt = reqFt * 2;
   let message: string | null = null;
   if (hasViolation) {
     if (roomTooSmall) {
-      message = `Insufficient clearance — X-POLE requires at least ${reqFt} ft (${reqR.toFixed(2)} m) radius around the pole.`;
+      message = `Insufficient clearance — X-POLE requires at least ${minRoomFt} ft × ${minRoomFt} ft (${(reqClearanceM * 2).toFixed(2)} m) for ${reqFt} ft clearance.`;
     } else if (poleViolation) {
-      message = `Poles too close — keep at least ${reqFt} ft (${reqR.toFixed(2)} m) minimum spacing.`;
+      message = `Poles too close — keep at least ${reqFt} ft (${reqClearanceM.toFixed(2)} m) center-to-center spacing.`;
     } else if (obstacleViolation) {
-      message = `Object inside ${reqFt} ft (${reqR.toFixed(2)} m) minimum clearance zone.`;
+      message = `Object inside ${reqFt} ft (${reqClearanceM.toFixed(2)} m) diameter clearance zone.`;
     } else if (wallViolation) {
-      message = `Wall too close (${Math.max(0, minWallDistM).toFixed(2)} m) — minimum ${reqFt} ft (${reqR.toFixed(2)} m) clearance required.`;
+      message = `Wall too close (${Math.max(0, minWallDistM).toFixed(2)} m) — keep ${reqFt} ft clearance ring inside walls.`;
     }
   }
 
   return {
     hasViolation,
     violatedPoleIds: violated,
-    requiredRadiusM: reqR,
+    requiredRadiusM: reqClearanceM,
     minObservedWallDistM: Number.isFinite(minWallDistM) ? Number(minWallDistM.toFixed(2)) : 0,
     message,
   };

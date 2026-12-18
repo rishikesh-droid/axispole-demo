@@ -35,6 +35,7 @@ export interface FloorPoleMarker {
   mount: BaseMountId;
   isSelected: boolean;
   hasClearanceViolation?: boolean;
+  ringColorHex?: string;
 }
 
 export interface EnvironmentRigHandle {
@@ -241,6 +242,26 @@ export function createEnvironmentRig(
     polygonOffsetFactor: -1,
     polygonOffsetUnits: -1,
   });
+
+  // Per-Specification ring highlight materials (S1 purple, S2 emerald, S3 amber, ...)
+  const specRingMatCache = new Map<string, THREE.MeshBasicMaterial>();
+  function getSpecRingMaterial(hexColor: string, isDarkScene: boolean): THREE.MeshBasicMaterial {
+    const key = `${hexColor.toLowerCase()}|${isDarkScene ? 'd' : 'l'}`;
+    const existing = specRingMatCache.get(key);
+    if (existing) return existing;
+    const mat = new THREE.MeshBasicMaterial({
+      map: textures.clearanceRing,
+      color: new THREE.Color(hexColor),
+      transparent: true,
+      opacity: isDarkScene ? 0.86 : 0.78,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1,
+    });
+    specRingMatCache.set(key, mat);
+    return mat;
+  }
 
   const apronMat = new THREE.MeshStandardMaterial({
     color: 0x111217,
@@ -778,10 +799,23 @@ export function createEnvironmentRig(
     metalness: 0.02,
     side: THREE.FrontSide,
   });
+  // Dedicated cloned wood textures for 5–10 wall polygon floors so rectangular floorMat.repeat never double-scales them
+  const polyWoodAlbedo = textures.studioWoodAlbedo.clone();
+  polyWoodAlbedo.wrapS = THREE.RepeatWrapping;
+  polyWoodAlbedo.wrapT = THREE.RepeatWrapping;
+  polyWoodAlbedo.repeat.set(1, 1);
+  polyWoodAlbedo.needsUpdate = true;
+
+  const polyWoodBump = textures.woodBump.clone();
+  polyWoodBump.wrapS = THREE.RepeatWrapping;
+  polyWoodBump.wrapT = THREE.RepeatWrapping;
+  polyWoodBump.repeat.set(1, 1);
+  polyWoodBump.needsUpdate = true;
+
   const polyFloorMat = new THREE.MeshStandardMaterial({
     color: 0xffffff,
-    map: textures.studioWoodAlbedo,
-    bumpMap: textures.woodBump,
+    map: polyWoodAlbedo,
+    bumpMap: polyWoodBump,
     bumpScale: 0.0045,
     roughness: 0.44,
     metalness: 0.04,
@@ -834,8 +868,9 @@ export function createEnvironmentRig(
     const floorGeo = new THREE.ShapeGeometry(floorShape);
     const fPos = floorGeo.attributes.position as THREE.BufferAttribute;
     const fUv = floorGeo.attributes.uv as THREE.BufferAttribute;
+    // Match exact 2.2m world plank tile repeat used by rectangular studio floors (1:1 plank dimensions)
     for (let i = 0; i < fPos.count; i++) {
-      fUv.setXY(i, fPos.getX(i) * 0.42, fPos.getY(i) * 0.42);
+      fUv.setXY(i, fPos.getX(i) / 2.2, fPos.getY(i) / 2.2);
     }
     fUv.needsUpdate = true;
 
@@ -2034,12 +2069,17 @@ export function createEnvironmentRig(
       sh.position.set(m.x, 0.004, m.z);
       sh.scale.set(0.72, 0.72, 1);
 
-      const isViolated = Boolean(m.hasClearanceViolation) || clearance.status === 'restricted';
+      const isViolated = Boolean(m.hasClearanceViolation);
       cr.visible = config.showClearanceRing || isViolated;
-      cr.material = isViolated ? clearanceRingAlertMat : clearanceRingMat;
+      cr.material = isViolated
+        ? clearanceRingAlertMat
+        : m.ringColorHex
+          ? getSpecRingMaterial(m.ringColorHex, config.lighting !== 'studio-daylight')
+          : clearanceRingMat;
       cr.position.set(m.x, 0.018, m.z);
-      const rad = Math.max(1.83, config.clearanceRadiusM || 1.83);
-      cr.scale.set(rad * 2, rad * 2, 1);
+      // Official X-POLE clearance ring: diameter = clearanceRadiusM (e.g., 6 ft = 1.8288 m dia, 3 ft radius)
+      const clearanceDia = Math.max(1.8288, config.clearanceRadiusM || 1.8288);
+      cr.scale.set(clearanceDia, clearanceDia, 1);
 
       if (m.isSelected && (markers.length > 1 || dragBoundaryState?.active)) {
         selectionRingMesh.visible = true;
@@ -2186,9 +2226,13 @@ export function createEnvironmentRig(
       contactShadowMat.dispose();
       clearanceRingMat.dispose();
       clearanceRingAlertMat.dispose();
+      specRingMatCache.forEach((m) => m.dispose());
+      specRingMatCache.clear();
       polyWallMat.dispose();
       polyCeilingMat.dispose();
       polyFloorMat.dispose();
+      polyWoodAlbedo.dispose();
+      polyWoodBump.dispose();
       polyOutlineMat.dispose();
       selectionRingMat.dispose();
       boundaryLineMat.dispose();

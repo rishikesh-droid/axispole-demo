@@ -603,11 +603,7 @@ export function InspectorCallout({
                       onClick={onToggleInferredObjects}
                       data-testid="hud-toggle-objects"
                       aria-pressed={showInferredObjects}
-                      title={
-                        roomReplica.fourWallRoom.aiObjectDetectionStatus?.engine === 'local-cv'
-                          ? 'Show or hide 3D furniture detected by Local Architectural CV'
-                          : 'Show or hide AI-detected 3D room furniture & objects'
-                      }
+                      title="Show or hide 3D furniture detected by Local Architectural CV"
                       className={`px-2 py-0.5 rounded-md border text-[10px] font-semibold inline-flex items-center gap-1 whitespace-nowrap shrink-0 ${
                         showInferredObjects ? btnActive : btnIdle
                       }`}
@@ -619,18 +615,6 @@ export function InspectorCallout({
                       )}
                       <span>3D Objects ({roomReplica.objects.length})</span>
                     </button>
-                  ) : roomReplica.fourWallRoom.aiObjectDetectionStatus?.engine === 'gemini-vision' ? (
-                    <span
-                      className={`px-1.5 py-0.5 rounded-md border text-[9.5px] font-medium whitespace-nowrap ${
-                        isDark
-                          ? 'border-emerald-400/30 bg-emerald-500/10 text-emerald-300'
-                          : 'border-emerald-300 bg-emerald-50 text-emerald-700'
-                      }`}
-                      title="Gemini Vision analyzed your room and found open floor space with no blocking furniture"
-                      data-testid="hud-objects-status"
-                    >
-                      AI Scan: Clear Room
-                    </span>
                   ) : roomReplica.fourWallRoom.aiObjectDetectionStatus?.engine === 'local-cv' ? (
                     <span
                       className={`px-1.5 py-0.5 rounded-md border text-[9.5px] font-medium whitespace-nowrap ${
@@ -642,18 +626,6 @@ export function InspectorCallout({
                       data-testid="hud-objects-status"
                     >
                       CV Scan: Clear Room
-                    </span>
-                  ) : roomReplica.fourWallRoom.aiObjectDetectionStatus?.error ? (
-                    <span
-                      className={`px-1.5 py-0.5 rounded-md border text-[9.5px] font-medium whitespace-nowrap max-w-[200px] truncate ${
-                        isDark
-                          ? 'border-amber-400/35 bg-amber-500/15 text-amber-200'
-                          : 'border-amber-300 bg-amber-50 text-amber-800'
-                      }`}
-                      title={roomReplica.fourWallRoom.aiObjectDetectionStatus.error}
-                      data-testid="hud-objects-status"
-                    >
-                      AI Off · {roomReplica.fourWallRoom.aiObjectDetectionStatus.error}
                     </span>
                   ) : null}
 

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   analyzeFloorClearance,
   BASE_MOUNTS,
+  buildPolesFromSpecs,
   calculateHeightSolution,
   canFitAdditionalPole,
   clampPoleHeightCm,
@@ -12,10 +13,13 @@ import {
   computeFullRoomCamera,
   computeInRoomOrbitPosition,
   computeLocalCeilingHeightCm,
+  computePoleDistributionSlots,
   computeVaultBayLayout,
   computeVaultedCeilingHeightAtX,
   createInitialPoles,
+  createInitialSpecs,
   createNextPoleInstance,
+  createNextSpec,
   DEFAULT_CONFIG,
   DEV_MIN_ROOM_SIZE_M,
   DEV_MIN_WALL_CLEARANCE_M,
@@ -23,8 +27,10 @@ import {
   exportBOMToCSV,
   findAvailablePoleSlot,
   formatHeightMetricAndImperial,
+  FT_TO_M,
   generateBOM,
   generateMultiPoleBOM,
+  getClearanceRingRadiusM,
   getCushionHeightCm,
   getMinPoleSeparationM,
   getMinRoomSizeM,
@@ -127,9 +133,9 @@ test('computeLocalCeilingHeightCm tracks sloped vaulted ceiling across multi-pol
 
 test('analyzeFloorClearance detects optimal, tight, restricted, and dev bypass modes with 6ft default', () => {
   assert.equal(DEFAULT_CONFIG.mount, 'permanent-ceiling');
-  assert.equal(DEFAULT_CONFIG.clearanceRadiusM, 1.83);
+  assert.ok(Math.abs(DEFAULT_CONFIG.clearanceRadiusM - MIN_WALL_CLEARANCE_M) < 1e-4);
 
-  const opt = analyzeFloorClearance(5.0, 5.0, 'permanent-ceiling', true, 1.83);
+  const opt = analyzeFloorClearance(5.0, 5.0, 'permanent-ceiling', true, MIN_WALL_CLEARANCE_M);
   assert.equal(opt.status, 'optimal');
   assert.equal(opt.minClearRadiusM, MIN_WALL_CLEARANCE_M);
 
@@ -162,25 +168,25 @@ test('lighting presets expose 5 studio & fitness presets with accurate dark/ligh
   assert.equal(isDarkLighting('cyber-pulse'), true);
 });
 
-test('clampPolePosition enforces 6ft/7ft/8ft clearance from walls, poles, and objects, and bypasses in Dev Test', () => {
+test('clampPolePosition enforces 6ft/7ft/8ft clearance diameter (3ft/3.5ft/4ft ring radius) from walls, poles, and objects', () => {
   assert.equal(getMinRoomSizeM(true), MIN_ROOM_SIZE_M);
   assert.equal(getMinRoomSizeM(false), DEV_MIN_ROOM_SIZE_M);
-  assert.equal(getWallClearanceMarginM('permanent-ceiling', true, 1.83), 1.83);
-  assert.equal(getWallClearanceMarginM('permanent-ceiling', true, 2.13), 2.13);
-  assert.equal(getWallClearanceMarginM('permanent-ceiling', true, 2.44), 2.44);
+  assert.equal(getWallClearanceMarginM('permanent-ceiling', true, 1.83), getClearanceRingRadiusM(1.83));
+  assert.equal(getWallClearanceMarginM('permanent-ceiling', true, 2.13), getClearanceRingRadiusM(2.13));
+  assert.equal(getWallClearanceMarginM('permanent-ceiling', true, 2.44), getClearanceRingRadiusM(2.44));
   assert.equal(getWallClearanceMarginM('permanent-ceiling', false, 1.83), 0.2);
 
-  // 6 ft (1.83m) wall clearance in 6.0m x 6.0m room
+  // 6 ft diameter (3 ft = 0.915m ring radius) wall clearance in 6.0m x 6.0m room
   const clamped6 = clampPolePosition(4.0, -4.0, 6.0, 6.0, 'permanent-ceiling', [], true, 1.83);
   assert.equal(clamped6.hitWallBoundary, true);
-  assert.ok(Math.abs(clamped6.x) <= 6.0 / 2 - 1.83 + 1e-3);
-  assert.ok(Math.abs(clamped6.z) <= 6.0 / 2 - 1.83 + 1e-3);
+  assert.ok(Math.abs(clamped6.x) <= 6.0 / 2 - getClearanceRingRadiusM(1.83) + 1e-3);
+  assert.ok(Math.abs(clamped6.z) <= 6.0 / 2 - getClearanceRingRadiusM(1.83) + 1e-3);
 
-  // 8 ft (2.44m) wall clearance in 6.0m x 6.0m room
+  // 8 ft diameter (4 ft = 1.22m ring radius) wall clearance in 6.0m x 6.0m room
   const clamped8 = clampPolePosition(4.0, -4.0, 6.0, 6.0, 'permanent-ceiling', [], true, 2.44);
   assert.equal(clamped8.hitWallBoundary, true);
-  assert.ok(Math.abs(clamped8.x) <= 6.0 / 2 - 2.44 + 1e-3);
-  assert.ok(Math.abs(clamped8.z) <= 6.0 / 2 - 2.44 + 1e-3);
+  assert.ok(Math.abs(clamped8.x) <= 6.0 / 2 - getClearanceRingRadiusM(2.44) + 1e-3);
+  assert.ok(Math.abs(clamped8.z) <= 6.0 / 2 - getClearanceRingRadiusM(2.44) + 1e-3);
 
   // Dev Test (No Clearance) removes clearance in a compact 2.0m room
   const clampedOff = clampPolePosition(0.75, -0.75, 2.0, 2.0, 'permanent-ceiling', [], false, 1.83);
@@ -188,7 +194,7 @@ test('clampPolePosition enforces 6ft/7ft/8ft clearance from walls, poles, and ob
   assert.equal(clampedOff.x, 0.75);
   assert.equal(clampedOff.z, -0.75);
 
-  // 6 ft (1.83m) inter-pole separation
+  // 6 ft (1.83m) inter-pole center-to-center separation
   const sibling = [{ x: -1.0, z: 0 }];
   const tooClose = clampPolePosition(-0.5, 0, 7.0, 7.0, 'permanent-ceiling', sibling, true, 1.83);
   assert.equal(tooClose.hitPoleBoundary, true);
@@ -197,21 +203,21 @@ test('clampPolePosition enforces 6ft/7ft/8ft clearance from walls, poles, and ob
       getMinPoleSeparationM('permanent-ceiling', 'permanent-ceiling', true, 1.83) - 0.01
   );
 
-  // 6 ft (1.83m) clearance from a room object (e.g. sofa at left edge)
+  // Ring radius (0.915m) clearance from a room object (e.g. sofa at left edge)
   const sofa = [{ x: -2.0, z: 0, widthM: 1.0, depthM: 2.0 }];
   assert.equal(
-    isPositionValidForNewPole(0, 0, [], 8.0, 8.0, 'permanent-ceiling', true, 1.83, sofa),
+    isPositionValidForNewPole(-0.8, 0, [], 8.0, 8.0, 'permanent-ceiling', true, 1.83, sofa),
     false,
-    'Center (0,0) is only 1.5m from sofa right edge (-1.5), violating 6ft (1.83m) clearance'
+    '(-0.8,0) is only 0.7m from sofa right edge (-1.5), violating 3ft (0.915m) ring clearance'
   );
   assert.equal(
-    isPositionValidForNewPole(0.4, 0, [], 8.0, 8.0, 'permanent-ceiling', true, 1.83, sofa),
+    isPositionValidForNewPole(0.0, 0, [], 8.0, 8.0, 'permanent-ceiling', true, 1.83, sofa),
     true,
-    '(0.4,0) is 1.9m from sofa right edge (-1.5), satisfying 6ft (1.83m) clearance'
+    '(0,0) is 1.5m from sofa right edge (-1.5), satisfying 3ft (0.915m) ring clearance'
   );
   // Dev Test ignores obstacle clearance
   assert.equal(
-    isPositionValidForNewPole(0, 0, [], 8.0, 8.0, 'permanent-ceiling', false, 1.83, sofa),
+    isPositionValidForNewPole(-0.8, 0, [], 8.0, 8.0, 'permanent-ceiling', false, 1.83, sofa),
     true
   );
 });
@@ -382,6 +388,7 @@ test('cushion automatically bridges difference whenever pole height is below cei
 test('space-aware pole placement fits multiple poles in large rooms while strictly enforcing 6ft/7ft/8ft clearance', () => {
   // Large 9.5m x 9.5m room should easily fit >= 7 poles with 6 ft (1.83m) clearance
   const largePoles = createInitialPoles();
+  const ringR = getClearanceRingRadiusM(1.83);
   while (largePoles.length < 7) {
     const next = tryCreateNextPoleInstance(
       largePoles,
@@ -394,9 +401,9 @@ test('space-aware pole placement fits multiple poles in large rooms while strict
       1.83
     );
     assert.ok(next, `Expected slot for pole #${largePoles.length + 1} in 9.5m × 9.5m room`);
-    // Verify 6 ft (1.83m) wall clearance
-    assert.ok(Math.abs(next.x) <= 9.5 / 2 - 1.83 + 1e-3);
-    assert.ok(Math.abs(next.z) <= 9.5 / 2 - 1.83 + 1e-3);
+    // Verify 3 ft (0.915m) ring wall clearance
+    assert.ok(Math.abs(next.x) <= 9.5 / 2 - ringR + 1e-3);
+    assert.ok(Math.abs(next.z) <= 9.5 / 2 - ringR + 1e-3);
     // Verify 6 ft (1.83m) separation from every existing pole
     for (const existing of largePoles) {
       assert.ok(
@@ -408,20 +415,20 @@ test('space-aware pole placement fits multiple poles in large rooms while strict
   }
   assert.equal(largePoles.length, 7);
 
-  // Compact 4.0m x 4.0m room with 6ft (1.83m) clearance can hold only 1 pole
+  // Compact 3.4m x 3.4m room with 6ft (1.83m) clearance can hold only 1 pole
   const smallRoomPoles = createInitialPoles();
-  assert.equal(canFitAdditionalPole(smallRoomPoles, 4.0, 4.0, 'permanent-ceiling', true, 1.83), false);
-  assert.equal(findAvailablePoleSlot(smallRoomPoles, 4.0, 4.0, 'permanent-ceiling', true, undefined, 1.83), null);
+  assert.equal(canFitAdditionalPole(smallRoomPoles, 3.4, 3.4, 'permanent-ceiling', true, 1.83), false);
+  assert.equal(findAvailablePoleSlot(smallRoomPoles, 3.4, 3.4, 'permanent-ceiling', true, undefined, 1.83), null);
 
-  // Right-click preferred spot validation respects 6ft (1.83m) wall margin
+  // Right-click preferred spot validation respects 3ft (0.915m) ring wall margin
   assert.equal(
     isPositionValidForNewPole(2.1, 2.1, createInitialPoles(), 8.0, 8.0, 'permanent-ceiling', true, 1.83),
     true
   );
   assert.equal(
-    isPositionValidForNewPole(2.5, 0, createInitialPoles(), 8.0, 8.0, 'permanent-ceiling', true, 1.83),
+    isPositionValidForNewPole(3.4, 0, createInitialPoles(), 8.0, 8.0, 'permanent-ceiling', true, 1.83),
     false,
-    '2.5m from center in 8.0m room leaves only 1.5m wall clearance (< 1.83m)'
+    '3.4m from center in 8.0m room leaves only 0.6m wall clearance (< 0.915m ring radius)'
   );
 });
 
@@ -493,5 +500,41 @@ test('multi-bay vaulted ceiling preserves genuine roof pitch even at 100ft (30.4
     assert.ok(hAtX >= 2.0 && hAtX <= 4.35, `Vault height out of range at x=${x}: ${hAtX}`);
   }
 });
+
+test('Compact vs Spacious distribution modes and multi-specification S1/S2 layout behave accurately in 30ft x 30ft studio', () => {
+  const room30 = 30 * FT_TO_M; // 9.144 m
+  const sixFt = 6 * FT_TO_M;   // 1.8288 m
+
+  const compactSlots = computePoleDistributionSlots(16, room30, room30, sixFt, 'compact');
+  const spaciousSlots = computePoleDistributionSlots(16, room30, room30, sixFt, 'spacious');
+  assert.equal(compactSlots.length, 16);
+  assert.equal(spaciousSlots.length, 16);
+
+  // Measure horizontal span across columns: spacious must spread wider than compact
+  const compactXs = [...new Set(compactSlots.map((s) => Number(s.x.toFixed(3))))].sort((a, b) => a - b);
+  const spaciousXs = [...new Set(spaciousSlots.map((s) => Number(s.x.toFixed(3))))].sort((a, b) => a - b);
+  assert.equal(compactXs.length, 4);
+  assert.equal(spaciousXs.length, 4);
+  const compactStep = compactXs[1] - compactXs[0];
+  const spaciousStep = spaciousXs[1] - spaciousXs[0];
+  assert.ok(Math.abs(compactStep - sixFt) < 0.02, `Compact pitch should equal 6ft (1.8288m), got ${compactStep}`);
+  assert.ok(spaciousStep > compactStep + 0.25, `Spacious pitch (${spaciousStep}m) should have clear breathing gaps over compact (${compactStep}m)`);
+
+  // Multi-spec S1 (x8) + S2 (x8) = 16 distinct colored poles S1-1..S1-8, S2-1..S2-8
+  const s1 = { ...createInitialSpecs(305)[0], qty: 8 };
+  const s2 = { ...createNextSpec([s1], 305), qty: 8 };
+  const poles = buildPolesFromSpecs([s1, s2], room30, room30, sixFt, 'spacious');
+  assert.equal(poles.length, 16);
+  assert.equal(poles[0].displayCode, 'S1-1');
+  assert.equal(poles[7].displayCode, 'S1-8');
+  assert.equal(poles[8].displayCode, 'S2-1');
+  assert.equal(poles[15].displayCode, 'S2-8');
+  assert.notEqual(poles[0].specColorHex, poles[8].specColorHex);
+
+  // Zero clearance violations for all 16 poles in 30ft x 30ft
+  const eval30 = evaluateRoomPoleClearance(poles, room30, room30, sixFt);
+  assert.equal(eval30.hasViolation, false);
+});
+
 
 

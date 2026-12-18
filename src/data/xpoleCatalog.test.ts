@@ -168,3 +168,79 @@ test('imperial/metric height helpers round-trip cleanly', () => {
   assert.equal(feetAndInchesToCm(9, 0), 274);
   assert.equal(formatUsdExact(1118.52), '$1,118.52');
 });
+
+test('generateXPoleQuote groups poles cleanly into specSummaryLines by Specification (S1, S2)', () => {
+  const poles: PoleInstance[] = [
+    {
+      id: 'spec-1-1',
+      label: 'S1-1',
+      specId: 'spec-1',
+      specCode: 'S1',
+      specUnitIndex: 1,
+      displayCode: 'S1-1',
+      specColorHex: '#6d28d9',
+      finish: 'chrome',
+      diameterMm: 45,
+      heightCm: 274,
+      cushionPlacement: 'top',
+      isSpinning: true,
+      spinRpm: 18,
+      x: -1.5,
+      z: 0,
+    },
+    {
+      id: 'spec-1-2',
+      label: 'S1-2',
+      specId: 'spec-1',
+      specCode: 'S1',
+      specUnitIndex: 2,
+      displayCode: 'S1-2',
+      specColorHex: '#6d28d9',
+      finish: 'chrome',
+      diameterMm: 45,
+      heightCm: 274,
+      cushionPlacement: 'top',
+      isSpinning: true,
+      spinRpm: 18,
+      x: 0.5,
+      z: 0,
+    },
+    {
+      id: 'spec-2-1',
+      label: 'S2-1',
+      specId: 'spec-2',
+      specCode: 'S2',
+      specUnitIndex: 1,
+      displayCode: 'S2-1',
+      specColorHex: '#059669',
+      finish: 'brass',
+      diameterMm: 40,
+      heightCm: 274,
+      cushionPlacement: 'top',
+      isSpinning: true,
+      spinRpm: 16,
+      x: 2.5,
+      z: 0,
+    },
+  ];
+
+  const quote = generateXPoleQuote(poles, {
+    priceTier: 'retail',
+    ceilingType: 'flat',
+    ceilingHeightCm: 274,
+    roomWidthM: 9.144,
+    roomDepthM: 9.144,
+  });
+
+  assert.equal(quote.specSummaryLines.length, 2);
+  assert.equal(quote.specSummaryLines[0].specCode, 'S1');
+  assert.equal(quote.specSummaryLines[0].qty, 2);
+  assert.equal(quote.specSummaryLines[0].subtotalUsd, Number((782.93 * 2).toFixed(2)));
+  assert.equal(quote.specSummaryLines[1].specCode, 'S2');
+  assert.equal(quote.specSummaryLines[1].qty, 1);
+
+  const csv = exportXPoleQuoteToCSV(quote);
+  assert.ok(csv.includes('"S1"'));
+  assert.ok(csv.includes('"S2"'));
+});
+

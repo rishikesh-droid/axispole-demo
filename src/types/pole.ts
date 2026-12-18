@@ -87,6 +87,22 @@ export interface PoleContextMenuState {
   worldZ?: number;
 }
 
+export type PoleDistributionMode = 'compact' | 'spacious';
+
+export interface PoleSpec {
+  id: string;
+  code: string; // 'S1', 'S2', ..., 'S6'
+  colorHex: string;
+  finish: PoleFinishId;
+  powderTone?: PowderCoatTone;
+  diameterMm: PoleDiameterMm;
+  heightCm: number;
+  cushionPlacement: CushionPlacement;
+  isSpinning: boolean;
+  spinRpm: number;
+  qty: number;
+}
+
 export interface PoleInstance {
   id: string;
   label: string;
@@ -99,6 +115,12 @@ export interface PoleInstance {
   spinRpm: number;
   x: number;
   z: number;
+  specId?: string;
+  specCode?: string;
+  specUnitIndex?: number;
+  displayCode?: string;
+  specColorHex?: string;
+  manual?: boolean;
 }
 
 export interface PoleClampResult {
@@ -257,6 +279,7 @@ export interface PoleRigConfig {
   roomWallCount?: number;
   roomShapePreset?: RoomShapePresetId;
   roomPolygon?: RoomPoint2D[];
+  poleDistribution?: PoleDistributionMode;
 }
 
 export interface AssemblyPartOffsets {

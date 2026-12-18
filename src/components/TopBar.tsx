@@ -1,4 +1,4 @@
-import { FileText } from 'lucide-react';
+import { FileText, RotateCcw } from 'lucide-react';
 import type { LightingPreset, ModalId, PriceTierId } from '../types/pole';
 import { isDarkLighting } from '../utils/poleConfig';
 import { formatUsdExact, XPOLE_CATALOG } from '../data/xpoleCatalog';
@@ -10,6 +10,7 @@ interface TopBarProps {
   arCameraActive: boolean;
   onOpenModal: (modal: ModalId) => void;
   onJumpToSelection: () => void;
+  onResetAll: () => void;
 }
 
 export function TopBar({
@@ -19,6 +20,7 @@ export function TopBar({
   arCameraActive,
   onOpenModal,
   onJumpToSelection,
+  onResetAll,
 }: TopBarProps) {
   if (arCameraActive) return null;
 
@@ -51,6 +53,10 @@ export function TopBar({
     ? 'hover:bg-white/[0.08] border-transparent hover:border-white/12'
     : 'hover:bg-white/65 border-transparent hover:border-stone-900/10';
 
+  const resetBtnClass = isDark
+    ? 'bg-white/[0.06] hover:bg-white/[0.14] border-white/14 text-zinc-200 hover:text-white'
+    : 'bg-white/75 hover:bg-white border-stone-900/12 text-stone-700 hover:text-stone-950 shadow-xs';
+
   const ctaGlass = isDark
     ? 'bg-violet-600/80 hover:bg-violet-500/90 text-white border-violet-300/35 shadow-[0_4px_18px_rgba(124,58,237,0.38),inset_0_1px_0_rgba(255,255,255,0.22)]'
     : 'bg-violet-700/90 hover:bg-violet-700 text-white border-violet-500/40 shadow-[0_4px_16px_rgba(109,40,217,0.28),inset_0_1px_0_rgba(255,255,255,0.24)]';
@@ -61,8 +67,8 @@ export function TopBar({
     <header
       className={`fixed top-0 left-0 right-0 z-30 h-12 sm:h-13 px-3 sm:px-6 flex items-center justify-between gap-2 sm:gap-4 border-b backdrop-blur-xl backdrop-saturate-150 transition-colors duration-200 ${headerGlass}`}
     >
-      {/* Zone 1: Minimal Official X-POLE Transparent Logo */}
-      <div className="flex items-center shrink-0">
+      {/* Zone 1: Minimal Official X-POLE Logo + Reset Studio Button */}
+      <div className="flex items-center gap-2 sm:gap-3 shrink-0">
         <img
           src="/assets/aistudio/logo-xpole__1__ae18a8c2.png"
           alt="X-POLE — Leaders in Pole & Aerial Fitness"
@@ -73,6 +79,18 @@ export function TopBar({
               : 'drop-shadow-[0_1px_2px_rgba(255,255,255,0.6)]'
           }`}
         />
+
+        <button
+          type="button"
+          onClick={onResetAll}
+          data-testid="topbar-reset-button"
+          title="Reset studio & clear imported GLB / captured room"
+          aria-label="Reset studio to default room"
+          className={`min-h-[30px] sm:min-h-[32px] px-2 sm:px-2.5 py-1 rounded-xl border text-[11px] font-semibold inline-flex items-center gap-1.5 backdrop-blur-md transition-all duration-150 active:scale-[0.96] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-400 ${resetBtnClass}`}
+        >
+          <RotateCcw className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+          <span className="hidden sm:inline">Reset</span>
+        </button>
       </div>
 
       {/* Zone 2: Estimated Price + Request Quote Primary CTA */}

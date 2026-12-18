@@ -90,33 +90,44 @@ test('clampPointInsidePolygon keeps pole inside custom L-shape and reports dista
   assert.ok(deep.inscribedRadiusM > 1.2);
 });
 
-test('computeMaxPolesForRoom calculates exact capacity at X-POLE 6ft (1.83m) clearance', () => {
-  // Small room below 2 * 1.83m (3.66m): 0 compliant poles
-  const tiny = computeMaxPolesForRoom(3.2, 3.2, 1.83);
+test('computeMaxPolesForRoom calculates exact official X-POLE capacity at 6ft (1.8288m) clearance', () => {
+  const FT = 0.3048;
+  const SIX_FT = 6 * FT;
+
+  // Small room below 2 * 6ft (12ft / 3.6576m): 0 compliant poles
+  const tiny = computeMaxPolesForRoom(3.2, 3.2, SIX_FT);
   assert.equal(tiny.maxPoles, 0);
 
   // Single-pole room 4.0m × 4.0m
-  const small = computeMaxPolesForRoom(4.0, 4.0, 1.83);
+  const small = computeMaxPolesForRoom(4.0, 4.0, SIX_FT);
   assert.equal(small.maxPoles, 1);
 
-  // Previous 10.5m × 10.5m studio (4 orthogonal, 6 staggered hex non-overlapping)
-  const medium = computeMaxPolesForRoom(10.5, 10.5, 1.83);
-  assert.ok(medium.maxPoles >= 16, `10.5m square studio should fit >= 16 poles, got ${medium.maxPoles}`);
-  assert.equal(medium.maxPolesNonOverlapping, 6);
+  // Official X-POLE benchmark: 30 ft × 30 ft @ 6 ft clearance = exact 16 poles (4 × 4)
+  const studio30 = computeMaxPolesForRoom(30 * FT, 30 * FT, SIX_FT);
+  assert.equal(studio30.maxPoles, 16);
 
-  // Expanded 20.0m × 20.0m commercial studio (25 orthogonal, 27 staggered hex non-overlapping)
-  const large = computeMaxPolesForRoom(20.0, 20.0, 1.83, undefined, 64);
+  // Official X-POLE benchmark: 60 ft × 60 ft @ 6 ft clearance = exact 81 poles (9 × 9)
+  const studio60 = computeMaxPolesForRoom(60 * FT, 60 * FT, SIX_FT);
+  assert.equal(studio60.maxPoles, 81);
+
+  // 10.5m × 10.5m studio fits 16 poles orthogonally (4 non-overlapping 2C spacing)
+  const medium = computeMaxPolesForRoom(10.5, 10.5, SIX_FT);
+  assert.ok(medium.maxPoles >= 16, `10.5m square studio should fit >= 16 poles, got ${medium.maxPoles}`);
+  assert.equal(medium.maxPolesNonOverlapping, 4);
+
+  // 20.0m × 20.0m commercial studio capped cleanly at 64 when maxStudioCap=64
+  const large = computeMaxPolesForRoom(20.0, 20.0, SIX_FT, undefined, 64);
   assert.equal(large.maxPoles, 64);
-  assert.equal(large.maxPolesNonOverlapping, 27);
+  assert.equal(large.maxPolesNonOverlapping, 25);
 
   // Octagon 10m × 10m has fewer poles than square 10m × 10m
   const oct = generateRoomPolygon(8, 10.0, 10.0, 'octagon-8');
-  const octCap = computeMaxPolesForRoom(10.0, 10.0, 1.83, oct, 64);
+  const octCap = computeMaxPolesForRoom(10.0, 10.0, SIX_FT, oct, 64);
   assert.ok(octCap.maxPoles >= 8 && octCap.maxPoles <= 16);
 
-  // 100ft × 100ft (30.48m × 30.48m) studio hits max capacity cleanly
-  const mega = computeMaxPolesForRoom(30.48, 30.48, 1.83, undefined, 64);
-  assert.equal(mega.maxPoles, 64);
+  // 100ft × 100ft (30.48m × 30.48m) studio hits default 100 studio cap cleanly
+  const mega = computeMaxPolesForRoom(30.48, 30.48, SIX_FT);
+  assert.equal(mega.maxPoles, 100);
 });
 
 test('movePolygonEdge supports stretching up to 100ft (30.48m) and clipPolygonToXBand slices multi-wall vaulted bays cleanly', () => {

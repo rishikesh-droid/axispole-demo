@@ -616,6 +616,10 @@ export interface XPoleResolution {
 export interface XPoleQuoteLine {
   poleId: string;
   poleLabel: string;
+  specId?: string;
+  specCode?: string;
+  specColorHex?: string;
+  displayCode?: string;
   diameterMm: PoleDiameterMm;
   finish: PoleFinishId;
   finishLabel: string;
@@ -629,6 +633,26 @@ export interface XPoleQuoteLine {
   lineRetailUsd: number;
 }
 
+export interface XPoleSpecSummaryLine {
+  specId: string;
+  specCode: string;
+  specColorHex: string;
+  qty: number;
+  diameterMm: PoleDiameterMm;
+  finish: PoleFinishId;
+  finishLabel: string;
+  powderTone?: 'black' | 'white';
+  heightCm: number;
+  heightMm: number;
+  cushionHeightCm: number;
+  isSpinning: boolean;
+  resolution: XPoleResolution;
+  unitTotalUsd: number;
+  unitRetailUsd: number;
+  subtotalUsd: number;
+  subtotalRetailUsd: number;
+}
+
 export interface XPoleQuoteSummary {
   priceTier: PriceTierId;
   priceTierLabel: string;
@@ -637,6 +661,7 @@ export interface XPoleQuoteSummary {
   roomDepthM: number;
   ceilingHeightCm: number;
   lines: XPoleQuoteLine[];
+  specSummaryLines: XPoleSpecSummaryLine[];
   totalUsd: number;
   retailTotalUsd: number;
   savingsUsd: number;
@@ -780,7 +805,11 @@ export function generateXPoleQuote(
     const cushionHeightCm = Math.max(0, Math.round(opts.ceilingHeightCm - pole.heightCm));
     return {
       poleId: pole.id,
-      poleLabel: pole.label,
+      poleLabel: pole.displayCode ?? pole.label,
+      specId: pole.specId,
+      specCode: pole.specCode,
+      specColorHex: pole.specColorHex,
+      displayCode: pole.displayCode,
       diameterMm: pole.diameterMm,
       finish: pole.finish,
       finishLabel: getXPoleFinishLabel(pole.finish, pole.powderTone),
@@ -795,6 +824,39 @@ export function generateXPoleQuote(
     };
   });
 
+  // Group lines by Pole Specification (S1, S2, ...) for concise commercial quotes
+  const specMap = new Map<string, XPoleSpecSummaryLine>();
+  lines.forEach((line, idx) => {
+    const key = line.specId ?? `spec-fallback-${idx}`;
+    const existing = specMap.get(key);
+    if (existing) {
+      existing.qty += 1;
+      existing.subtotalUsd = Number((existing.subtotalUsd + line.lineTotalUsd).toFixed(2));
+      existing.subtotalRetailUsd = Number((existing.subtotalRetailUsd + line.lineRetailUsd).toFixed(2));
+    } else {
+      specMap.set(key, {
+        specId: key,
+        specCode: line.specCode ?? `S${specMap.size + 1}`,
+        specColorHex: line.specColorHex ?? '#6d28d9',
+        qty: 1,
+        diameterMm: line.diameterMm,
+        finish: line.finish,
+        finishLabel: line.finishLabel,
+        powderTone: line.powderTone,
+        heightCm: line.heightCm,
+        heightMm: line.heightMm,
+        cushionHeightCm: line.cushionHeightCm,
+        isSpinning: line.isSpinning,
+        resolution: line.resolution,
+        unitTotalUsd: line.lineTotalUsd,
+        unitRetailUsd: line.lineRetailUsd,
+        subtotalUsd: line.lineTotalUsd,
+        subtotalRetailUsd: line.lineRetailUsd,
+      });
+    }
+  });
+  const specSummaryLines = Array.from(specMap.values());
+
   const totalUsd = Number(lines.reduce((sum, l) => sum + l.lineTotalUsd, 0).toFixed(2));
   const retailTotalUsd = Number(lines.reduce((sum, l) => sum + l.lineRetailUsd, 0).toFixed(2));
   const savingsUsd = Number(Math.max(0, retailTotalUsd - totalUsd).toFixed(2));
@@ -808,6 +870,7 @@ export function generateXPoleQuote(
     roomDepthM: opts.roomDepthM,
     ceilingHeightCm: opts.ceilingHeightCm,
     lines,
+    specSummaryLines,
     totalUsd,
     retailTotalUsd,
     savingsUsd,
@@ -842,7 +905,8 @@ export function formatFeetInches(cm: number): string {
 
 export function exportXPoleQuoteToCSV(quote: XPoleQuoteSummary): string {
   const header = [
-    'Pole',
+    'Spec',
+    'Qty',
     'Auto-Selected PX Part/Ext',
     'Height Range',
     'Configured Height (mm)',
@@ -853,23 +917,27 @@ export function exportXPoleQuoteToCSV(quote: XPoleQuoteSummary): string {
     'Notes',
     'Price Tier',
     'Unit Price (USD)',
+    'Subtotal (USD)',
   ];
-  const rows = quote.lines.map((line) => [
-    line.poleLabel,
-    line.resolution.part.id,
-    line.resolution.part.heightFtLabel,
-    String(line.heightMm),
-    line.finishLabel,
-    `${line.diameterMm}mm`,
+  const rows = quote.specSummaryLines.map((spec) => [
+    spec.specCode,
+    String(spec.qty),
+    spec.resolution.part.id,
+    spec.resolution.part.heightFtLabel,
+    String(spec.heightMm),
+    spec.finishLabel,
+    `${spec.diameterMm}mm`,
     quote.ceilingType === 'vaulted' ? 'Vaulted/Slanted' : 'Flat',
-    line.resolution.includedHardware.join(' + '),
-    line.resolution.notes.join(' | '),
+    spec.resolution.includedHardware.join(' + '),
+    spec.resolution.notes.join(' | '),
     quote.priceTierLabel,
-    line.resolution.available ? line.lineTotalUsd.toFixed(2) : 'UNAVAILABLE',
+    spec.resolution.available ? spec.unitTotalUsd.toFixed(2) : 'UNAVAILABLE',
+    spec.resolution.available ? spec.subtotalUsd.toFixed(2) : 'UNAVAILABLE',
   ]);
   rows.push([
     'TOTAL',
-    `${quote.lines.length} Pole(s)`,
+    String(quote.lines.length),
+    `${quote.lines.length} Pole(s) across ${quote.specSummaryLines.length} Spec(s)`,
     '',
     '',
     '',
@@ -878,6 +946,7 @@ export function exportXPoleQuoteToCSV(quote: XPoleQuoteSummary): string {
     '',
     quote.savingsUsd > 0 ? `Wholesale savings $${quote.savingsUsd.toFixed(2)}` : '',
     quote.priceTierLabel,
+    '',
     quote.totalUsd.toFixed(2),
   ]);
 

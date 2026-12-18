@@ -10,19 +10,21 @@ import {
 } from 'react';
 import {
   AlertTriangle,
+  ArrowLeft,
   ArrowLeftRight,
   Camera,
   Check,
   CheckCircle2,
   Compass,
+  Download,
   ImagePlus,
   Loader2,
   Minus,
+  Monitor,
   Plus,
   RotateCw,
   Ruler,
   Scan,
-  Sparkles,
   Trash2,
   Upload,
   Video,
@@ -42,7 +44,6 @@ import {
   buildMultiWallRoomReplica,
   detectCornerQuadAndAspectFromDataUrl,
   estimateMultiWallDimensions,
-  refineWallCornerQuadWithAi,
 } from '../utils/fourWallReconstructor';
 import { prewarmRoomWallImageCache } from '../three/roomReplicaBuilder';
 import {
@@ -182,6 +183,19 @@ interface RoomCaptureModalProps {
   onClose: () => void;
   onGenerateRoom: (scene: RoomReplicaScene) => void;
   onTriggerImportGlb?: () => void;
+  onLaunchLiveAr?: () => void;
+}
+
+function detectIsMobileDevice(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  if (/Android|iPhone|iPad|iPod|Mobile|webOS|BlackBerry|IEMobile|Opera Mini/i.test(ua)) {
+    return true;
+  }
+  if (typeof window !== 'undefined' && navigator.maxTouchPoints > 1 && window.innerWidth < 1024) {
+    return true;
+  }
+  return false;
 }
 
 export function RoomCaptureModal({
@@ -199,7 +213,11 @@ export function RoomCaptureModal({
   onClose,
   onGenerateRoom,
   onTriggerImportGlb,
+  onLaunchLiveAr,
 }: RoomCaptureModalProps) {
+  const isMobileDevice = useMemo(() => detectIsMobileDevice(), []);
+  // Entry step prioritizes Live Camera AR view over multi-wall photo capture
+  const [captureStep, setCaptureStep] = useState<'choose' | 'photos'>('choose');
   // 1st slot is 'back' internally (rendered straight ahead in 3D as "Front Facing")
   const [activeSlot, setActiveSlot] = useState<AnyWallSlotId>('back');
   const [inputMode, setInputMode] = useState<'camera' | 'preview'>('camera');
@@ -208,13 +226,9 @@ export function RoomCaptureModal({
   const [swapSource, setSwapSource] = useState<AnyWallSlotId | null>(null);
   const [isGenerating, setIsGenerating] = useState(false);
   const [genProgress, setGenProgress] = useState<string>('Building 3D Room…');
-  const [detectObjectsAi, setDetectObjectsAi] = useState(true);
   const [genError, setGenError] = useState<string | null>(null);
   const [draggingHandle, setDraggingHandle] = useState<DragHandleTarget | null>(null);
   const [isDetectingCorners, setIsDetectingCorners] = useState(false);
-  const [aiCornerLockedSlots, setAiCornerLockedSlots] = useState<
-    Partial<Record<AnyWallSlotId, boolean>>
-  >({});
   const [wallAspects, setWallAspects] = useState<Partial<Record<AnyWallSlotId, number>>>({});
 
   // Phone Compass & Tilt Sensor State
@@ -301,30 +315,27 @@ export function RoomCaptureModal({
       ? getTurnGuidanceForTargetSlot(compassReading.headingDeg, referenceHeadingDeg, activeSlot)
       : null;
 
+  // Reset entry step whenever modal opens: prioritize chooser if no wall photos yet
+  const prevOpenRef = useRef(false);
+  useEffect(() => {
+    if (open && !prevOpenRef.current) {
+      setCaptureStep(capturedCount > 0 || !onLaunchLiveAr ? 'photos' : 'choose');
+    }
+    prevOpenRef.current = open;
+  }, [open, capturedCount, onLaunchLiveAr]);
+
   const runCvCornerDetection = useCallback(
-    async (slot: AnyWallSlotId, dataUrl: string, withAi = false) => {
+    async (slot: AnyWallSlotId, dataUrl: string) => {
       const gen = (cornerDetectGenRef.current[slot] ?? 0) + 1;
       cornerDetectGenRef.current[slot] = gen;
       detectingSlotsRef.current.add(slot);
       setIsDetectingCorners(true);
-      setAiCornerLockedSlots((prev) => ({ ...prev, [slot]: false }));
       try {
-        // Phase 1 (<15ms): Upgraded local macro-slab & texture-suppressed CV for instant corner pins
+        // Fast (<15ms) deterministic local architectural CV for instant corner pins
         const { quad, aspectRatio } = await detectCornerQuadAndAspectFromDataUrl(dataUrl);
         if (cornerDetectGenRef.current[slot] !== gen) return;
         onChangeCornerQuads((prev) => ({ ...prev, [slot]: quad }));
         setWallAspects((prev) => ({ ...prev, [slot]: aspectRatio }));
-
-        // Phase 2 (on-demand via Auto AI+CV button): Gemini Vision architectural corner lock
-        // Keeps free-tier Gemini RPM quota free during batch upload for Build 3D Room object detection.
-        if (withAi) {
-          const wallTitle = getWallSlotDescriptor(slot, wallCount).title;
-          const aiQuad = await refineWallCornerQuadWithAi(dataUrl, wallTitle);
-          if (aiQuad && cornerDetectGenRef.current[slot] === gen) {
-            onChangeCornerQuads((prev) => ({ ...prev, [slot]: aiQuad }));
-            setAiCornerLockedSlots((prev) => ({ ...prev, [slot]: true }));
-          }
-        }
       } catch {
         // Fallback handled inside buildMultiWallRoomReplica
       } finally {
@@ -334,7 +345,7 @@ export function RoomCaptureModal({
         }
       }
     },
-    [onChangeCornerQuads, wallCount]
+    [onChangeCornerQuads]
   );
 
   // Automatically detect corners & image aspects for any loaded wall photo
@@ -513,18 +524,21 @@ export function RoomCaptureModal({
       setCompassReading(reading);
     };
 
+    if (!isMobileDevice) return;
     window.addEventListener('deviceorientationabsolute', handleOrientation, true);
     window.addEventListener('deviceorientation', handleOrientation, true);
     return () => {
       window.removeEventListener('deviceorientationabsolute', handleOrientation, true);
       window.removeEventListener('deviceorientation', handleOrientation, true);
     };
-  }, [open, compassPermission]);
+  }, [open, compassPermission, isMobileDevice]);
 
   // Auto-select wall slot as user turns around the room once reference heading is locked
   useEffect(() => {
     if (
       !open ||
+      !isMobileDevice ||
+      captureStep !== 'photos' ||
       !autoSelectByCompass ||
       !compassMatch ||
       inputMode !== 'camera' ||
@@ -536,7 +550,7 @@ export function RoomCaptureModal({
     if (Math.abs(compassMatch.offsetFromIdealDeg) <= 30 && compassMatch.slot !== activeSlot) {
       setActiveSlot(compassMatch.slot);
     }
-  }, [open, autoSelectByCompass, compassMatch, inputMode, swapSource, activeSlot]);
+  }, [open, isMobileDevice, captureStep, autoSelectByCompass, compassMatch, inputMode, swapSource, activeSlot]);
 
   const handleEnableIOSCompass = async () => {
     const res = await requestCompassPermission();
@@ -551,7 +565,7 @@ export function RoomCaptureModal({
     setReferenceHeadingDeg(refDeg);
   };
 
-  // Manage camera stream lifecycle strictly while modal is open & in camera mode
+  // Manage camera stream lifecycle strictly while modal is open & in photo camera mode
   useEffect(() => {
     if (!open) {
       stopCamera();
@@ -560,7 +574,7 @@ export function RoomCaptureModal({
       setGenError(null);
       return;
     }
-    if (inputMode === 'camera') {
+    if (captureStep === 'photos' && inputMode === 'camera') {
       void startCamera();
     } else {
       stopCamera();
@@ -568,7 +582,7 @@ export function RoomCaptureModal({
     return () => {
       stopCamera();
     };
-  }, [open, inputMode, startCamera, stopCamera]);
+  }, [open, captureStep, inputMode, startCamera, stopCamera]);
 
   // Close on Escape
   useEffect(() => {
@@ -769,10 +783,8 @@ export function RoomCaptureModal({
     (kind: 'wall' | 'depth', ck: CornerKey) => (e: ReactPointerEvent<HTMLButtonElement>) => {
       e.preventDefault();
       e.stopPropagation();
-      // Cancel any in-flight AI corner refinement for this slot so user drags always win
       const slot = activeSlotRef.current;
       cornerDetectGenRef.current[slot] = (cornerDetectGenRef.current[slot] ?? 0) + 1;
-      setAiCornerLockedSlots((prev) => ({ ...prev, [slot]: false }));
       setDraggingHandle({ kind, key: ck });
     };
 
@@ -873,7 +885,7 @@ export function RoomCaptureModal({
       const replica = await buildMultiWallRoomReplica(photos, wallCount, ceilingHeightCm, {
         orientations,
         cornerQuads,
-        detectObjects: detectObjectsAi,
+        detectObjects: true,
         onProgress: setGenProgress,
       });
       const wallUrls =
@@ -941,59 +953,79 @@ export function RoomCaptureModal({
       data-testid="room-capture-modal"
     >
       <div
-        className={`w-full max-w-[820px] max-h-[95dvh] flex flex-col rounded-2xl border backdrop-blur-2xl backdrop-saturate-150 overflow-hidden ${panelGlass}`}
+        className={`w-full ${captureStep === 'choose' ? 'max-w-[580px]' : 'max-w-[820px]'} max-h-[95dvh] flex flex-col rounded-2xl border backdrop-blur-2xl backdrop-saturate-150 overflow-hidden ${panelGlass}`}
       >
         {/* Header */}
         <div className={`px-3.5 sm:px-5 py-2.5 sm:py-3 border-b flex items-center justify-between gap-3 ${dividerClass}`}>
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
-              <h2 className="text-sm sm:text-base font-bold tracking-tight truncate">
-                Capture Your Room
-              </h2>
-              <span
-                className={`px-2 py-0.5 rounded-full font-mono text-[10.5px] font-bold tabular-nums border ${
-                  allCaptured
-                    ? 'bg-emerald-500/20 border-emerald-400/45 text-emerald-400'
-                    : canGenerate
-                      ? 'bg-violet-500/20 border-violet-400/45 text-violet-400'
-                      : isDark
-                        ? 'bg-white/8 border-white/12 text-zinc-300'
-                        : 'bg-stone-100 border-stone-300 text-stone-700'
-                }`}
-                data-testid="capture-wall-counter"
-              >
-                {capturedCount}/{wallCount} Walls{sampleWallCount > 0 && canGenerate ? ` (+${sampleWallCount} Sample)` : ''}
-              </span>
-              {roomAlignment.evaluatedCount > 0 && (
-                <span
-                  className={`px-2 py-0.5 rounded-full font-mono text-[10px] font-bold tabular-nums border inline-flex items-center gap-1 ${getGradeBadgeClasses(
-                    roomAlignment.grade,
-                    isDark
-                  )}`}
-                  data-testid="room-alignment-summary"
+              {captureStep === 'photos' && onLaunchLiveAr && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    stopCamera();
+                    setCaptureStep('choose');
+                  }}
+                  data-testid="capture-back-to-chooser"
+                  className={`px-2 py-0.5 rounded-lg border text-[10.5px] font-semibold inline-flex items-center gap-1 transition-colors ${btnIdle}`}
                 >
-                  {roomAlignment.grade === 'excellent' || roomAlignment.grade === 'good' ? (
-                    <CheckCircle2 className="w-3 h-3" aria-hidden="true" />
-                  ) : (
-                    <AlertTriangle className="w-3 h-3" aria-hidden="true" />
-                  )}
-                  <span>
-                    {roomAlignment.label} · {roomAlignment.overallPct}%
-                  </span>
-                </span>
+                  <ArrowLeft className="w-3 h-3" aria-hidden="true" />
+                  <span>Options</span>
+                </button>
               )}
-              {compassReading && (
-                <span
-                  className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-full font-mono text-[10px] font-semibold bg-violet-500/15 border border-violet-400/35 text-violet-400"
-                  data-testid="compass-live-badge"
-                >
-                  <Compass className="w-3 h-3" aria-hidden="true" />
-                  <span>{Math.round(compassReading.headingDeg)}°</span>
-                </span>
+              <h2 className="text-sm sm:text-base font-bold tracking-tight truncate">
+                {captureStep === 'choose' ? 'Preview in Your Room' : 'Capture Your Room'}
+              </h2>
+              {captureStep === 'photos' && (
+                <>
+                  <span
+                    className={`px-2 py-0.5 rounded-full font-mono text-[10.5px] font-bold tabular-nums border ${
+                      allCaptured
+                        ? 'bg-emerald-500/20 border-emerald-400/45 text-emerald-400'
+                        : canGenerate
+                          ? 'bg-violet-500/20 border-violet-400/45 text-violet-400'
+                          : isDark
+                            ? 'bg-white/8 border-white/12 text-zinc-300'
+                            : 'bg-stone-100 border-stone-300 text-stone-700'
+                    }`}
+                    data-testid="capture-wall-counter"
+                  >
+                    {capturedCount}/{wallCount} Walls{sampleWallCount > 0 && canGenerate ? ` (+${sampleWallCount} Sample)` : ''}
+                  </span>
+                  {roomAlignment.evaluatedCount > 0 && (
+                    <span
+                      className={`px-2 py-0.5 rounded-full font-mono text-[10px] font-bold tabular-nums border inline-flex items-center gap-1 ${getGradeBadgeClasses(
+                        roomAlignment.grade,
+                        isDark
+                      )}`}
+                      data-testid="room-alignment-summary"
+                    >
+                      {roomAlignment.grade === 'excellent' || roomAlignment.grade === 'good' ? (
+                        <CheckCircle2 className="w-3 h-3" aria-hidden="true" />
+                      ) : (
+                        <AlertTriangle className="w-3 h-3" aria-hidden="true" />
+                      )}
+                      <span>
+                        {roomAlignment.label} · {roomAlignment.overallPct}%
+                      </span>
+                    </span>
+                  )}
+                  {isMobileDevice && compassReading && (
+                    <span
+                      className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-full font-mono text-[10px] font-semibold bg-violet-500/15 border border-violet-400/35 text-violet-400"
+                      data-testid="compass-live-badge"
+                    >
+                      <Compass className="w-3 h-3" aria-hidden="true" />
+                      <span>{Math.round(compassReading.headingDeg)}°</span>
+                    </span>
+                  )}
+                </>
               )}
             </div>
             <p className={`text-[11px] truncate ${mutedText}`}>
-              Upload 1 to {wallCount} wall photos (unfilled walls become sample walls). Add extra walls for 5–8 sided rooms.
+              {captureStep === 'choose'
+                ? 'Choose live camera preview or build a 3D room from wall photos.'
+                : `Upload 1 to ${wallCount} wall photos (unfilled walls become sample walls). Add extra walls for 5–8 sided rooms.`}
             </p>
           </div>
           <button
@@ -1008,6 +1040,127 @@ export function RoomCaptureModal({
           </button>
         </div>
 
+        {captureStep === 'choose' ? (
+          <div className="p-4 sm:p-6 space-y-4" data-testid="room-capture-chooser">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+              {/* Primary Option: Live Camera AR Room View */}
+              <button
+                type="button"
+                onClick={() => {
+                  stopCamera();
+                  onLaunchLiveAr?.();
+                }}
+                data-testid="chooser-live-camera-btn"
+                className={`group text-left p-4 rounded-2xl border-2 transition-all flex flex-col justify-between gap-3 ${
+                  isDark
+                    ? 'border-violet-500/70 bg-violet-500/15 hover:bg-violet-500/24 text-white shadow-[0_12px_30px_rgba(124,58,237,0.22)]'
+                    : 'border-violet-600 bg-violet-50/90 hover:bg-violet-100/80 text-stone-900 shadow-[0_10px_28px_rgba(109,40,217,0.14)]'
+                }`}
+              >
+                <div className="space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="w-10 h-10 rounded-xl bg-violet-600 text-white inline-flex items-center justify-center shadow-sm">
+                      <Camera className="w-5 h-5" aria-hidden="true" />
+                    </span>
+                    <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider bg-violet-600 text-white">
+                      Recommended
+                    </span>
+                  </div>
+                  <div>
+                    <h3 className="text-sm font-bold tracking-tight">
+                      See Pole Live on Camera
+                    </h3>
+                    <p className={`mt-1 text-xs leading-relaxed ${mutedText}`}>
+                      Point your camera at your space to see an auto-aligned 3D pole and instant 6 ft clearance check.
+                    </p>
+                  </div>
+                </div>
+                <div className="text-xs font-bold text-violet-600 dark:text-violet-300 inline-flex items-center gap-1">
+                  <span>Launch Live View →</span>
+                </div>
+              </button>
+
+              {/* Secondary Option: Multi-Wall Photo Room Capture */}
+              <button
+                type="button"
+                onClick={() => setCaptureStep('photos')}
+                data-testid="chooser-photo-capture-btn"
+                className={`group text-left p-4 rounded-2xl border transition-all flex flex-col justify-between gap-3 ${
+                  isDark
+                    ? 'border-white/15 bg-white/[0.04] hover:bg-white/[0.09] text-zinc-100'
+                    : 'border-stone-900/15 bg-white hover:bg-stone-50 text-stone-900'
+                }`}
+              >
+                <div className="space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span
+                      className={`w-10 h-10 rounded-xl inline-flex items-center justify-center border ${
+                        isDark
+                          ? 'bg-white/10 border-white/15 text-zinc-100'
+                          : 'bg-stone-100 border-stone-200 text-stone-700'
+                      }`}
+                    >
+                      <ImagePlus className="w-5 h-5" aria-hidden="true" />
+                    </span>
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border inline-flex items-center gap-1 ${
+                        isDark
+                          ? 'border-white/12 bg-white/[0.05] text-zinc-300'
+                          : 'border-stone-200 bg-stone-100 text-stone-600'
+                      }`}
+                      data-testid="chooser-device-badge"
+                    >
+                      {isMobileDevice ? (
+                        <>
+                          <Compass className="w-3 h-3" aria-hidden="true" />
+                          <span>Mobile</span>
+                        </>
+                      ) : (
+                        <>
+                          <Monitor className="w-3 h-3" aria-hidden="true" />
+                          <span>Desktop / Laptop</span>
+                        </>
+                      )}
+                    </span>
+                  </div>
+                  <div>
+                    <h3 className="text-sm font-bold tracking-tight">
+                      Capture Room from Photos
+                    </h3>
+                    <p className={`mt-1 text-xs leading-relaxed ${mutedText}`}>
+                      Upload 1 to 8 wall photos to reconstruct an interactive 3D studio with floor & wall scaling.
+                    </p>
+                  </div>
+                </div>
+                <div className={`text-xs font-semibold ${isDark ? 'text-zinc-300' : 'text-stone-700'}`}>
+                  <span>Open Photo Builder →</span>
+                </div>
+              </button>
+            </div>
+
+            {onTriggerImportGlb && (
+              <div className={`pt-3 border-t flex items-center justify-between gap-2 ${dividerClass}`}>
+                <span className={`text-[11px] ${mutedText}`}>
+                  Already have a 3D LiDAR or room scan?
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    stopCamera();
+                    onClose();
+                    onTriggerImportGlb();
+                  }}
+                  data-testid="chooser-import-glb-btn"
+                  className={`px-3 py-1.5 rounded-xl border text-xs font-semibold inline-flex items-center gap-1.5 transition-colors ${btnIdle}`}
+                >
+                  <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Import .glb</span>
+                </button>
+              </div>
+            )}
+          </div>
+        ) : (
+          <>
         {/* Scrollable Body */}
         <div className="flex-1 min-h-0 overflow-y-auto p-3.5 sm:p-4 space-y-3">
           {/* Active Wall Workspace + Mini Room Plan */}
@@ -1036,9 +1189,7 @@ export function RoomCaptureModal({
                       <span>
                         {activeQuad.source === 'user-adjusted'
                           ? `Aligned ${activeQuality.scorePct}%`
-                          : aiCornerLockedSlots[activeSlot]
-                            ? `AI Locked ${activeQuality.scorePct}%`
-                            : `${activeQuality.label} ${activeQuality.scorePct}%`}
+                          : `${activeQuality.label} ${activeQuality.scorePct}%`}
                       </span>
                     </span>
                   ) : (
@@ -1062,10 +1213,10 @@ export function RoomCaptureModal({
                       </button>
                       <button
                         type="button"
-                        onClick={() => void runCvCornerDetection(activeSlot, activePhoto, true)}
+                        onClick={() => void runCvCornerDetection(activeSlot, activePhoto)}
                         disabled={isDetectingCorners}
                         data-testid="auto-cv-corners-btn"
-                        title="Run high-accuracy Gemini AI + CV wall & ceiling corner lock on this wall"
+                        title="Run local architectural CV wall & ceiling corner lock on this wall"
                         className="px-2 py-1 rounded-lg bg-white/10 hover:bg-white/20 disabled:opacity-60 border border-emerald-400/40 text-emerald-200 text-[10.5px] font-semibold inline-flex items-center gap-1 transition-colors whitespace-nowrap"
                       >
                         {isDetectingCorners ? (
@@ -1073,7 +1224,7 @@ export function RoomCaptureModal({
                         ) : (
                           <Scan className="w-3 h-3" aria-hidden="true" />
                         )}
-                        <span>{isDetectingCorners ? 'Detecting…' : 'Auto AI+CV'}</span>
+                        <span>{isDetectingCorners ? 'Detecting…' : 'Auto Corners'}</span>
                       </button>
                     </>
                   )}
@@ -1691,9 +1842,21 @@ export function RoomCaptureModal({
                 </div>
               )}
 
-              {/* Compass + Mistake-Proof Reorder Controls */}
+              {/* Device-Aware Compass + Mistake-Proof Reorder Controls */}
               <div className="flex flex-col gap-1.5 w-full max-w-[172px]">
-                {compassPermission === 'needs-permission' ? (
+                {!isMobileDevice ? (
+                  <div
+                    className={`px-2 py-1 rounded-lg border text-[9.5px] flex items-center justify-center gap-1 ${
+                      isDark
+                        ? 'border-white/10 bg-white/[0.03] text-zinc-400'
+                        : 'border-stone-200 bg-white/60 text-stone-500'
+                    }`}
+                    data-testid="device-mode-pill"
+                  >
+                    <Monitor className="w-3 h-3 shrink-0 opacity-80" aria-hidden="true" />
+                    <span className="truncate">Desktop / Laptop Mode</span>
+                  </div>
+                ) : compassPermission === 'needs-permission' ? (
                   <button
                     type="button"
                     onClick={handleEnableIOSCompass}
@@ -1734,7 +1897,7 @@ export function RoomCaptureModal({
                         ? 'border-white/10 bg-white/[0.03] text-zinc-400'
                         : 'border-stone-200 bg-white/60 text-stone-500'
                     }`}
-                    data-testid="compass-standby-pill"
+                    data-testid="device-mode-pill"
                   >
                     <Compass className="w-3 h-3 shrink-0 opacity-75" aria-hidden="true" />
                     <span className="truncate">Phone Compass Ready</span>
@@ -1988,20 +2151,6 @@ export function RoomCaptureModal({
           className={`px-3.5 sm:px-5 py-3 border-t flex flex-wrap items-center justify-between gap-2.5 ${dividerClass}`}
         >
           <div className="flex flex-wrap items-center gap-2.5 min-w-0">
-            <button
-              type="button"
-              onClick={() => setDetectObjectsAi((v) => !v)}
-              aria-pressed={detectObjectsAi}
-              data-testid="toggle-ai-objects"
-              title="Use Gemini Vision AI to identify furniture and place 3D objects inside your room"
-              className={`px-2.5 py-1 rounded-lg border text-[11px] font-semibold inline-flex items-center gap-1.5 transition-colors shrink-0 ${
-                detectObjectsAi ? btnActive : btnIdle
-              }`}
-            >
-              <Sparkles className="w-3 h-3" aria-hidden="true" />
-              <span>3D Object AI: {detectObjectsAi ? 'On' : 'Off'}</span>
-            </button>
-
             {onTriggerImportGlb && (
               <button
                 type="button"
@@ -2014,7 +2163,7 @@ export function RoomCaptureModal({
                 title="Import an existing .glb or .gltf 3D room scan instead of wall photos"
                 className={`px-2.5 py-1 rounded-lg border text-[11px] font-semibold inline-flex items-center gap-1.5 transition-colors shrink-0 ${btnIdle}`}
               >
-                <Upload className="w-3 h-3" aria-hidden="true" />
+                <Download className="w-3 h-3" aria-hidden="true" />
                 <span>Import .glb</span>
               </button>
             )}
@@ -2059,6 +2208,8 @@ export function RoomCaptureModal({
             </button>
           </div>
         </div>
+          </>
+        )}
       </div>
     </div>
   );

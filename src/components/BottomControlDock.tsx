@@ -13,6 +13,7 @@ import {
   Loader2,
   Lock,
   LogIn,
+  Minus,
   Move,
   Orbit,
   Package,
@@ -22,7 +23,6 @@ import {
   Sun,
   Sunset,
   Trash2,
-  Upload,
   Video,
   Volume2,
   VolumeX,
@@ -41,11 +41,13 @@ import type {
   PoleFinishId,
   PoleInstance,
   PoleRigConfig,
+  PoleSpec,
   PriceTierId,
   RoomShapePresetId,
 } from '../types/pole';
 import {
   DIAMETER_OPTIONS,
+  FT_TO_M,
   getCushionHeightCm,
   isDarkLighting,
   isHomeEnvironmentEligible,
@@ -54,6 +56,7 @@ import {
   MAX_POLE_HEIGHT_CM,
   MAX_POLES_IN_STUDIO,
   MAX_ROOM_SIZE_M,
+  MAX_SPECS_IN_STUDIO,
   MIN_CEILING_HEIGHT_CM,
   MIN_POLE_HEIGHT_CM,
   MIN_ROOM_SIZE_M,
@@ -85,9 +88,15 @@ interface BottomControlDockProps {
   config: PoleRigConfig;
   poles: PoleInstance[];
   activePole: PoleInstance;
+  specs: PoleSpec[];
+  activeSpecId: string;
   quote: XPoleQuoteSummary;
   canAddPole: boolean;
   onSelectPole: (poleId: string) => void;
+  onSelectSpec: (specId: string) => void;
+  onAddSpec: () => void;
+  onRemoveSpec: (specId: string) => void;
+  onChangeSpecQty: (specId: string, nextQty: number) => void;
   onAddPole: () => void;
   onRemoveActivePole: () => void;
   onCenterActivePole: () => void;
@@ -130,9 +139,9 @@ const CLEARANCE_OPTIONS: {
   label: string;
   radiusM: number;
 }[] = [
-  { id: '6ft', label: '6 ft (1.83 m) · X-POLE Min', radiusM: 1.83 },
-  { id: '7ft', label: '7 ft (2.13 m)', radiusM: 2.13 },
-  { id: '8ft', label: '8 ft (2.44 m)', radiusM: 2.44 },
+  { id: '6ft', label: '6 ft (1.83 m) · X-POLE Min', radiusM: 6 * FT_TO_M },
+  { id: '7ft', label: '7 ft (2.13 m)', radiusM: 7 * FT_TO_M },
+  { id: '8ft', label: '8 ft (2.44 m)', radiusM: 8 * FT_TO_M },
 ];
 
 function LightingIcon({ preset }: { preset: LightingPreset }) {
@@ -147,11 +156,17 @@ export function BottomControlDock({
   config,
   poles,
   activePole,
+  specs,
+  activeSpecId,
   quote,
   canAddPole,
-  onSelectPole,
-  onAddPole,
-  onRemoveActivePole,
+  onSelectPole: _onSelectPole,
+  onSelectSpec,
+  onAddSpec,
+  onRemoveSpec,
+  onChangeSpecQty,
+  onAddPole: _onAddPole,
+  onRemoveActivePole: _onRemoveActivePole,
   onCenterActivePole,
   onChangeActivePole,
   onApplyFinishToAll,
@@ -194,6 +209,12 @@ export function BottomControlDock({
   const [ceilInDraft, setCeilInDraft] = useState<string | null>(null);
   const [ceilMmDraft, setCeilMmDraft] = useState<string | null>(null);
   const [wallsDraft, setWallsDraft] = useState<string | null>(null);
+  const [specQtyDraft, setSpecQtyDraft] = useState<string | null>(null);
+
+  const activeSpec = useMemo(
+    () => specs.find((s) => s.id === activeSpecId) ?? specs[0],
+    [specs, activeSpecId]
+  );
 
   const activeResolution = useMemo(
     () =>
@@ -231,11 +252,7 @@ export function BottomControlDock({
   const isPulse = config.lighting === 'cyber-pulse';
 
   const minRoomSizeM = config.environment === 'replica' ? 1.5 : MIN_ROOM_SIZE_M;
-  const activePoleIndex = Math.max(
-    0,
-    poles.findIndex((p) => p.id === activePole.id)
-  );
-  const activePoleTag = poles.length > 1 ? `P${activePoleIndex + 1}` : 'Pole';
+  const activePoleTag = activeSpec ? activeSpec.code : 'S1';
   const maxActivePoleCm = Math.max(
     MIN_POLE_HEIGHT_CM,
     Math.min(config.ceilingHeightCm, MAX_POLE_HEIGHT_CM)
@@ -247,8 +264,8 @@ export function BottomControlDock({
   );
   const hasCushion = activeCushionCm > 0;
 
-  const roomWidthFt = Number((config.roomWidthM * 3.28084).toFixed(1));
-  const roomLengthFt = Number((config.roomDepthM * 3.28084).toFixed(1));
+  const roomWidthFt = Number((config.roomWidthM / FT_TO_M).toFixed(1));
+  const roomLengthFt = Number((config.roomDepthM / FT_TO_M).toFixed(1));
   const floorAreaSqM =
     config.environment !== 'replica' &&
     config.roomPolygon &&
@@ -268,7 +285,7 @@ export function BottomControlDock({
   );
   const maxDimDisplay = config.heightUnit === 'ft' ? 100 : Number(MAX_ROOM_SIZE_M.toFixed(2));
   const minDimDisplay =
-    config.heightUnit === 'ft' ? Number((minRoomSizeM * 3.28084).toFixed(1)) : minRoomSizeM;
+    config.heightUnit === 'ft' ? Number((minRoomSizeM / FT_TO_M).toFixed(1)) : minRoomSizeM;
   const maxDimLabel = config.heightUnit === 'ft' ? '100 ft' : `${MAX_ROOM_SIZE_M.toFixed(1)} m (100 ft)`;
   const minDimLabel =
     config.heightUnit === 'ft' ? `${minDimDisplay} ft` : `${minRoomSizeM.toFixed(1)} m`;
@@ -287,8 +304,8 @@ export function BottomControlDock({
       onNotify?.(`Minimum room ${label} is ${minDimLabel}.`, 'warning');
       return;
     }
-    const meters = config.heightUnit === 'ft' ? raw / 3.28084 : raw;
-    const clampedM = Number(Math.max(minRoomSizeM, Math.min(MAX_ROOM_SIZE_M, meters)).toFixed(2));
+    const meters = config.heightUnit === 'ft' ? raw * FT_TO_M : raw;
+    const clampedM = Number(Math.max(minRoomSizeM, Math.min(MAX_ROOM_SIZE_M, meters)).toFixed(3));
     onChangeConfig(axis === 'width' ? { roomWidthM: clampedM } : { roomDepthM: clampedM });
   };
 
@@ -548,7 +565,7 @@ export function BottomControlDock({
                 {isImportingGlb ? (
                   <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin" aria-hidden="true" />
                 ) : (
-                  <Upload className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  <Download className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                 )}
                 <span className="hidden md:inline">
                   {isImportingGlb ? 'Loading…' : 'Import GLB'}
@@ -699,10 +716,10 @@ export function BottomControlDock({
                                   }
                                   setWidthDraft(txt);
                                   if (raw >= minDimDisplay) {
-                                    const meters = config.heightUnit === 'ft' ? raw / 3.28084 : raw;
+                                    const meters = config.heightUnit === 'ft' ? raw * FT_TO_M : raw;
                                     onChangeConfig({
                                       roomWidthM: Number(
-                                        Math.max(minRoomSizeM, Math.min(MAX_ROOM_SIZE_M, meters)).toFixed(2)
+                                        Math.max(minRoomSizeM, Math.min(MAX_ROOM_SIZE_M, meters)).toFixed(3)
                                       ),
                                     });
                                   }
@@ -783,10 +800,10 @@ export function BottomControlDock({
                                   }
                                   setLengthDraft(txt);
                                   if (raw >= minDimDisplay) {
-                                    const meters = config.heightUnit === 'ft' ? raw / 3.28084 : raw;
+                                    const meters = config.heightUnit === 'ft' ? raw * FT_TO_M : raw;
                                     onChangeConfig({
                                       roomDepthM: Number(
-                                        Math.max(minRoomSizeM, Math.min(MAX_ROOM_SIZE_M, meters)).toFixed(2)
+                                        Math.max(minRoomSizeM, Math.min(MAX_ROOM_SIZE_M, meters)).toFixed(3)
                                       ),
                                     });
                                   }
@@ -1206,79 +1223,190 @@ export function BottomControlDock({
                       data-testid="step-pole-panel"
                       className="grid grid-cols-1 md:grid-cols-[0.88fr_1.52fr_0.96fr] gap-3.5 md:gap-4 animate-dock-panel"
                     >
-                      {/* Col 1: Multi-Pole Selector & Auto-Matched X-POLE PX Kit */}
+                      {/* Col 1: Pole Specifications (S1..S6), Editable Quantity Counter & Auto-Matched X-POLE PX Kit */}
                       <div className="space-y-2">
                         <div className="flex items-center justify-between gap-2">
-                          <span className={labelText}>Studio Poles</span>
+                          <span className={labelText}>Specifications</span>
                           <span className={`font-mono text-[10px] tabular-nums ${mutedText}`}>
-                            {poles.length} {poles.length === 1 ? 'pole' : 'poles'}
+                            {poles.length}/{Math.max(1, roomCapacity.maxPoles)} poles
                             {!canAddPole ? ' · full' : ''}
                           </span>
                         </div>
 
-                        <div className="flex flex-wrap items-center gap-1" role="group" aria-label="Studio poles">
-                          {poles.map((p, idx) => {
-                            const isSel = p.id === activePole.id;
+                        <div className="flex flex-wrap items-center gap-1" role="group" aria-label="Pole specifications">
+                          {specs.map((spec) => {
+                            const isSel = spec.id === activeSpec?.id;
                             return (
                               <button
-                                key={p.id}
+                                key={spec.id}
                                 type="button"
-                                onClick={() => onSelectPole(p.id)}
+                                data-testid={`spec-chip-${spec.code}`}
+                                onClick={() => {
+                                  setSpecQtyDraft(null);
+                                  onSelectSpec(spec.id);
+                                }}
                                 aria-pressed={isSel}
                                 className={`px-2 py-1 text-[11px] font-semibold rounded-lg border inline-flex items-center gap-1.5 whitespace-nowrap ${
                                   isSel ? glassBtnActive : glassBtnIdle
                                 }`}
                               >
                                 <span
-                                  className="w-2 h-2 rounded-full shrink-0"
-                                  style={{
-                                    backgroundColor:
-                                      p.finish === 'powder' && p.powderTone === 'white'
-                                        ? '#f1f3f6'
-                                        : POLE_FINISHES[p.finish].swatchHex,
-                                  }}
+                                  className="w-2.5 h-2.5 rounded-full shrink-0 ring-1 ring-black/15"
+                                  style={{ backgroundColor: spec.colorHex }}
                                   aria-hidden="true"
                                 />
-                                <span>P{idx + 1}</span>
+                                <span>{spec.code}</span>
+                                <span
+                                  className={`font-mono text-[10px] tabular-nums ${
+                                    isSel ? 'opacity-95' : mutedText
+                                  }`}
+                                >
+                                  ×{spec.qty}
+                                </span>
                               </button>
                             );
                           })}
 
-                          <button
-                            type="button"
-                            onClick={onAddPole}
-                            aria-disabled={!canAddPole}
-                            data-testid="add-pole-button"
-                            className={`px-2 py-1 text-[11px] font-semibold rounded-lg border inline-flex items-center gap-1 whitespace-nowrap ${
-                              canAddPole ? glassBtnIdle : `opacity-55 ${glassBtnIdle}`
-                            }`}
-                          >
-                            <Plus className="w-3 h-3" aria-hidden="true" />
-                            <span>{canAddPole ? 'Add' : 'Full'}</span>
-                          </button>
+                          {specs.length < MAX_SPECS_IN_STUDIO && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSpecQtyDraft(null);
+                                onAddSpec();
+                              }}
+                              aria-disabled={!canAddPole}
+                              data-testid="add-spec-button"
+                              title={
+                                canAddPole
+                                  ? 'Add another pole specification (different finish, diameter, or height)'
+                                  : 'Room capacity reached — increase room size or reduce another spec quantity'
+                              }
+                              className={`px-2 py-1 text-[11px] font-semibold rounded-lg border inline-flex items-center gap-1 whitespace-nowrap ${
+                                canAddPole ? glassBtnIdle : `opacity-55 ${glassBtnIdle}`
+                              }`}
+                            >
+                              <Plus className="w-3 h-3" aria-hidden="true" />
+                              <span>{canAddPole ? 'Add Spec' : 'Full'}</span>
+                            </button>
+                          )}
 
                           <button
                             type="button"
                             onClick={onCenterActivePole}
-                            title={`Center ${activePole.label}`}
-                            aria-label={`Center ${activePole.label}`}
+                            title={`Center ${activePole.displayCode ?? activePole.label}`}
+                            aria-label={`Center ${activePole.displayCode ?? activePole.label}`}
                             className={`p-1.5 rounded-lg border ${glassBtnIdle}`}
                           >
                             <Crosshair className="w-3.5 h-3.5" />
                           </button>
 
-                          {poles.length > 1 && (
+                          {specs.length > 1 && activeSpec && (
                             <button
                               type="button"
-                              onClick={onRemoveActivePole}
-                              aria-label={`Remove ${activePole.label}`}
-                              title={`Remove ${activePole.label}`}
+                              data-testid="remove-spec-button"
+                              onClick={() => {
+                                setSpecQtyDraft(null);
+                                onRemoveSpec(activeSpec.id);
+                              }}
+                              aria-label={`Remove specification ${activeSpec.code}`}
+                              title={`Remove ${activeSpec.code}`}
                               className={`p-1.5 rounded-lg border hover:text-rose-400 ${glassBtnIdle}`}
                             >
                               <Trash2 className="w-3.5 h-3.5" />
                             </button>
                           )}
                         </div>
+
+                        {/* Shopping-App Style Editable Quantity Counter for Active Spec */}
+                        {activeSpec && (
+                          <div
+                            className={`rounded-xl border px-2.5 py-1.5 flex items-center justify-between gap-2 ${subCardGlass}`}
+                          >
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <span
+                                className="w-2.5 h-2.5 rounded-full shrink-0"
+                                style={{ backgroundColor: activeSpec.colorHex }}
+                                aria-hidden="true"
+                              />
+                              <span className="text-[11px] font-bold truncate">
+                                {activeSpec.code} Quantity
+                              </span>
+                            </div>
+                            <div className="inline-flex items-center gap-1 shrink-0">
+                              <button
+                                type="button"
+                                data-testid="spec-qty-dec"
+                                aria-label={`Decrease ${activeSpec.code} quantity`}
+                                onClick={() => {
+                                  setSpecQtyDraft(null);
+                                  onChangeSpecQty(activeSpec.id, Math.max(1, activeSpec.qty - 1));
+                                }}
+                                disabled={activeSpec.qty <= 1}
+                                className={`w-7 h-7 rounded-lg border inline-flex items-center justify-center transition-colors ${
+                                  activeSpec.qty <= 1 ? 'opacity-40 cursor-not-allowed' : ''
+                                } ${glassBtnIdle}`}
+                              >
+                                <Minus className="w-3 h-3" aria-hidden="true" />
+                              </button>
+                              <input
+                                type="number"
+                                data-testid="spec-qty-input"
+                                aria-label={`${activeSpec.code} pole quantity`}
+                                min={1}
+                                max={Math.max(1, roomCapacity.maxPoles)}
+                                value={specQtyDraft !== null ? specQtyDraft : activeSpec.qty}
+                                onChange={(e) => {
+                                  const txt = e.target.value;
+                                  if (txt === '') {
+                                    setSpecQtyDraft('');
+                                    return;
+                                  }
+                                  const raw = Math.round(Number(txt));
+                                  if (!Number.isFinite(raw)) return;
+                                  setSpecQtyDraft(txt);
+                                  if (raw >= 1) {
+                                    onChangeSpecQty(activeSpec.id, raw);
+                                  }
+                                }}
+                                onBlur={() => {
+                                  if (specQtyDraft !== null) {
+                                    const raw = Math.round(Number(specQtyDraft));
+                                    if (Number.isFinite(raw)) {
+                                      onChangeSpecQty(activeSpec.id, Math.max(1, raw));
+                                    }
+                                    setSpecQtyDraft(null);
+                                  }
+                                }}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter' && specQtyDraft !== null) {
+                                    const raw = Math.round(Number(specQtyDraft));
+                                    if (Number.isFinite(raw)) {
+                                      onChangeSpecQty(activeSpec.id, Math.max(1, raw));
+                                    }
+                                    setSpecQtyDraft(null);
+                                    (e.target as HTMLInputElement).blur();
+                                  }
+                                }}
+                                className={`w-12 h-7 rounded-lg border px-1.5 text-center font-mono text-xs font-bold tabular-nums outline-none ${inputGlass}`}
+                              />
+                              <button
+                                type="button"
+                                data-testid="spec-qty-inc"
+                                aria-label={`Increase ${activeSpec.code} quantity`}
+                                onClick={() => {
+                                  setSpecQtyDraft(null);
+                                  onChangeSpecQty(activeSpec.id, activeSpec.qty + 1);
+                                }}
+                                aria-disabled={!canAddPole}
+                                className={`w-7 h-7 rounded-lg border inline-flex items-center justify-center transition-colors ${
+                                  canAddPole ? glassBtnIdle : `opacity-50 ${glassBtnIdle}`
+                                }`}
+                              >
+                                <Plus className="w-3 h-3" aria-hidden="true" />
+                              </button>
+                            </div>
+                          </div>
+                        )}
 
                         {/* What's Included (X-Joint + Official Always-Included Hardware) */}
                         <div
@@ -1675,35 +1803,52 @@ export function BottomControlDock({
                               </span>
                             </div>
                             <div className="space-y-1.5 max-h-[126px] overflow-y-auto dock-scroll pr-1">
-                              {quote.lines.map((line) => (
+                              {quote.specSummaryLines.map((specLine) => (
                                 <div
-                                  key={line.poleId}
-                                  data-testid={`quote-line-${line.poleId}`}
+                                  key={specLine.specId}
+                                  data-testid={`quote-spec-${specLine.specCode}`}
                                   className={`rounded-xl border px-2.5 py-1.5 flex items-center justify-between gap-2 ${
-                                    !line.resolution.available
+                                    !specLine.resolution.available
                                       ? 'border-amber-400/55 bg-amber-500/15'
                                       : subCardGlass
                                   }`}
                                 >
                                   <div className="min-w-0">
                                     <div className="flex items-center gap-1.5 text-[11px]">
-                                      <span className="font-bold">{line.poleLabel}</span>
+                                      <span
+                                        className="w-2.5 h-2.5 rounded-full shrink-0"
+                                        style={{ backgroundColor: specLine.specColorHex }}
+                                        aria-hidden="true"
+                                      />
+                                      <span className="font-bold">{specLine.specCode}</span>
+                                      <span className="font-mono text-[10px] font-bold opacity-80">
+                                        ×{specLine.qty}
+                                      </span>
                                       <span className="truncate font-medium">
-                                        {getXPoleFinishLabel(line.finish, line.powderTone)}
+                                        {getXPoleFinishLabel(specLine.finish, specLine.powderTone)}
                                       </span>
                                     </div>
                                     <div className={`text-[10px] font-mono tabular-nums flex items-center gap-1 ${mutedText}`}>
                                       <Package className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
-                                      <span className="truncate">{line.resolution.part.id}</span>
+                                      <span className="truncate">{specLine.resolution.part.id}</span>
                                       <span>·</span>
-                                      <span>{line.heightMm}mm</span>
+                                      <span>{specLine.diameterMm}mm</span>
+                                      <span>·</span>
+                                      <span>{specLine.heightMm}mm</span>
                                     </div>
                                   </div>
                                   <div className="text-right shrink-0">
-                                    {line.resolution.available ? (
-                                      <span className="block font-mono text-xs font-bold tabular-nums">
-                                        {isWholesaleLockedView ? '$•••.••' : formatUsdExact(line.resolution.retailPriceUsd)}
-                                      </span>
+                                    {specLine.resolution.available ? (
+                                      <>
+                                        <span className="block font-mono text-xs font-bold tabular-nums">
+                                          {isWholesaleLockedView ? '$•••.••' : formatUsdExact(specLine.subtotalRetailUsd)}
+                                        </span>
+                                        {specLine.qty > 1 && (
+                                          <span className={`block font-mono text-[9.5px] tabular-nums ${mutedText}`}>
+                                            {isWholesaleLockedView ? '$••• ea' : `${formatUsdExact(specLine.unitRetailUsd)} ea`}
+                                          </span>
+                                        )}
+                                      </>
                                     ) : (
                                       <span className="font-mono text-[10.5px] font-semibold text-amber-400">
                                         N/A

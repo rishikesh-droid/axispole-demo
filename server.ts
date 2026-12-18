@@ -2,12 +2,6 @@ import 'dotenv/config';
 import express, { type Request, type Response } from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import {
-  detectRoomObjectsWithGemini,
-  detectWallCornersWithGemini,
-  type RoomObjectDetectionRequest,
-  type WallCornerDetectionRequest,
-} from './server/geminiRoomObjects';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -23,72 +17,8 @@ async function startServer(): Promise<void> {
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({
       ok: true,
-      mode: 'hybrid-gemini-vision',
-      geminiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
+      mode: 'local-cv',
     });
-  });
-
-  app.post('/api/room/detect-objects', async (req: Request, res: Response) => {
-    try {
-      const payload = req.body as RoomObjectDetectionRequest;
-      const result = await detectRoomObjectsWithGemini(payload);
-      res.json(result);
-    } catch (err) {
-      const status =
-        typeof (err as { statusCode?: number; status?: number })?.statusCode === 'number'
-          ? (err as { statusCode: number }).statusCode
-          : typeof (err as { status?: number })?.status === 'number'
-            ? (err as { status: number }).status
-            : 500;
-      const message =
-        err instanceof Error
-          ? err.message
-          : 'Failed to detect 3D room objects via Gemini Vision.';
-      if (status === 503) {
-        res.status(200).json({
-          ok: false,
-          configured: false,
-          objects: [],
-          error: message,
-        });
-        return;
-      }
-      res.status(status >= 400 && status < 600 ? status : 500).json({
-        ok: false,
-        error: message,
-      });
-    }
-  });
-
-  app.post('/api/room/detect-wall-corners', async (req: Request, res: Response) => {
-    try {
-      const payload = req.body as WallCornerDetectionRequest;
-      const result = await detectWallCornersWithGemini(payload);
-      res.json(result);
-    } catch (err) {
-      const status =
-        typeof (err as { statusCode?: number; status?: number })?.statusCode === 'number'
-          ? (err as { statusCode: number }).statusCode
-          : typeof (err as { status?: number })?.status === 'number'
-            ? (err as { status: number }).status
-            : 500;
-      const message =
-        err instanceof Error
-          ? err.message
-          : 'Failed to detect wall and ceiling corners via Gemini Vision.';
-      if (status === 503) {
-        res.status(200).json({
-          ok: false,
-          configured: false,
-          error: message,
-        });
-        return;
-      }
-      res.status(status >= 400 && status < 600 ? status : 500).json({
-        ok: false,
-        error: message,
-      });
-    }
   });
 
   if (!IS_PROD) {

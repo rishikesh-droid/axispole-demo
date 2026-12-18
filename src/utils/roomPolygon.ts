@@ -573,16 +573,16 @@ export function clampPointInsidePolygon(
 export function computeMaxPolesForRoom(
   roomWidthM: number,
   roomDepthM: number,
-  clearanceRadiusM = 1.83,
+  clearanceRadiusM = 1.8288,
   polygon?: RoomPoint2D[],
-  maxStudioCap = 64
+  maxStudioCap = 100
 ): {
   maxPoles: number;
   maxPolesNonOverlapping: number;
   usableWidthM: number;
   usableDepthM: number;
 } {
-  const safeR = Math.max(0.5, clearanceRadiusM);
+  const safeC = Math.max(0.5, clearanceRadiusM);
   const poly =
     polygon && polygon.length >= 4
       ? ensureClockwisePolygon(polygon)
@@ -592,62 +592,44 @@ export function computeMaxPolesForRoom(
 
   const countPacking = (minWallM: number, minPoleSepM: number): number => {
     if (isRect) {
+      // Official X-POLE room capacity lattice:
+      // hx = W/2 - clearance, hz = D/2 - clearance
+      // cols = floor((2*hx + eps) / poleSep) + 1, rows = floor((2*hz + eps) / poleSep) + 1
+      // Example: 30ft (9.144m) @ 6ft (1.8288m) => hx = 2.7432m => 2*hx/1.8288 = 3 => 4x4 = 16 poles.
+      // Example: 60ft (18.288m) @ 6ft => hx = 7.3152m => 2*hx/1.8288 = 8 => 9x9 = 81 poles.
       const spanW = roomWidthM - minWallM * 2;
       const spanD = roomDepthM - minWallM * 2;
-      if (spanW < -1e-4 || spanD < -1e-4) return 0;
+      if (spanW < -0.015 || spanD < -0.015) return 0;
 
-      // Orthogonal grid
-      const cols = Math.floor((spanW + 1e-4) / minPoleSepM) + 1;
-      const rows = Math.floor((spanD + 1e-4) / minPoleSepM) + 1;
-      const gridCount = cols * rows;
-
-      // Staggered hexagonal packing (row spacing = sqrt(3)/2 * minPoleSepM)
-      const rowStep = minPoleSepM * Math.sqrt(3) * 0.5;
-      const hexRows = Math.floor((spanD + 1e-4) / rowStep) + 1;
-      let hexCount = 0;
-      for (let r = 0; r < hexRows; r++) {
-        const offset = r % 2 === 1 ? minPoleSepM * 0.5 : 0;
-        const avail = spanW - offset;
-        if (avail >= -1e-4) {
-          hexCount += Math.floor((avail + 1e-4) / minPoleSepM) + 1;
-        }
-      }
-
-      return Math.min(maxStudioCap, Math.max(gridCount, hexCount));
+      const cols = Math.floor((Math.max(0, spanW) + 0.015) / minPoleSepM) + 1;
+      const rows = Math.floor((Math.max(0, spanD) + 0.015) / minPoleSepM) + 1;
+      return Math.min(maxStudioCap, cols * rows);
     }
 
-    // General N-wall polygon packing (test orthogonal + hex lattice clipped to safe polygon interior)
+    // General N-wall polygon packing (orthogonal interior lattice clipped to safe polygon interior)
     const minX = bounds.minX + minWallM;
     const maxX = bounds.maxX - minWallM;
     const minZ = bounds.minZ + minWallM;
     const maxZ = bounds.maxZ - minWallM;
-    if (maxX < minX - 1e-4 || maxZ < minZ - 1e-4) return 0;
+    if (maxX < minX - 0.015 || maxZ < minZ - 0.015) return 0;
 
     let best = 0;
-    const rowStepHex = minPoleSepM * Math.sqrt(3) * 0.5;
-
-    for (const mode of ['grid', 'hex'] as const) {
-      const dz = mode === 'hex' ? rowStepHex : minPoleSepM;
-      for (const phase of [0, 0.5]) {
-        let count = 0;
-        let rowIdx = 0;
-        for (let z = minZ + dz * phase * 0.25; z <= maxZ + 1e-4; z += dz) {
-          const xShift = mode === 'hex' && rowIdx % 2 === 1 ? minPoleSepM * 0.5 : 0;
-          for (let x = minX + xShift; x <= maxX + 1e-4; x += minPoleSepM) {
-            if (signedDistanceInsidePolygon(x, z, poly) >= minWallM - 1e-3) {
-              count++;
-            }
+    for (const phase of [0, 0.5]) {
+      let count = 0;
+      for (let z = minZ + minPoleSepM * phase * 0.25; z <= maxZ + 0.015; z += minPoleSepM) {
+        for (let x = minX + minPoleSepM * phase * 0.25; x <= maxX + 0.015; x += minPoleSepM) {
+          if (signedDistanceInsidePolygon(x, z, poly) >= minWallM - 0.015) {
+            count++;
           }
-          rowIdx++;
         }
-        if (count > best) best = count;
       }
+      if (count > best) best = count;
     }
 
-    // Check deepest interior point for at least 1 pole if polygon just fits one circle
+    // Check deepest interior point for at least 1 pole if polygon fits one circle
     if (best === 0) {
       const deepest = findDeepestInteriorPoint(poly);
-      if (deepest.inscribedRadiusM >= minWallM - 1e-3) {
+      if (deepest.inscribedRadiusM >= minWallM - 0.015) {
         best = 1;
       }
     }
@@ -655,14 +637,14 @@ export function computeMaxPolesForRoom(
     return Math.min(maxStudioCap, best);
   };
 
-  const maxPoles = countPacking(safeR, safeR);
-  const maxPolesNonOverlapping = countPacking(safeR, safeR * 2);
+  const maxPoles = countPacking(safeC, safeC);
+  const maxPolesNonOverlapping = countPacking(safeC, safeC * 2);
 
   return {
     maxPoles,
     maxPolesNonOverlapping,
-    usableWidthM: Number(Math.max(0, bounds.widthM - safeR * 2).toFixed(2)),
-    usableDepthM: Number(Math.max(0, bounds.depthM - safeR * 2).toFixed(2)),
+    usableWidthM: Number(Math.max(0, bounds.widthM - safeC * 2).toFixed(2)),
+    usableDepthM: Number(Math.max(0, bounds.depthM - safeC * 2).toFixed(2)),
   };
 }
 

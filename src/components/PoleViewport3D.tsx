@@ -494,6 +494,7 @@ export const PoleViewport3D = forwardRef<PoleViewportHandle, PoleViewport3DProps
         x: number;
         z: number;
         isSelected: boolean;
+        ringColorHex?: string;
       }[] {
         const s = stateRef.current;
         if (s.arCameraActive) {
@@ -525,6 +526,7 @@ export const PoleViewport3D = forwardRef<PoleViewportHandle, PoleViewport3DProps
               x: s.arMeasurement.poleOffsetXM,
               z: calibratedZ,
               isSelected: true,
+              ringColorHex: active.specColorHex,
             },
           ];
         }
@@ -563,8 +565,8 @@ export const PoleViewport3D = forwardRef<PoleViewportHandle, PoleViewport3DProps
             poleHeightCm: Math.min(active.heightCm, rightCeilCm),
           };
           return [
-            { id: 'compare-left', rig: leftRig, x: -0.58, z: 0, isSelected: true },
-            { id: 'compare-right', rig: rightRig, x: 0.58, z: 0, isSelected: false },
+            { id: 'compare-left', rig: leftRig, x: -0.58, z: 0, isSelected: true, ringColorHex: active.specColorHex },
+            { id: 'compare-right', rig: rightRig, x: 0.58, z: 0, isSelected: false, ringColorHex: undefined },
           ];
         }
 
@@ -592,6 +594,7 @@ export const PoleViewport3D = forwardRef<PoleViewportHandle, PoleViewport3DProps
             x: p.x,
             z: p.z,
             isSelected: p.id === s.activePoleId,
+            ringColorHex: p.specColorHex,
           };
         });
       }
@@ -645,6 +648,7 @@ export const PoleViewport3D = forwardRef<PoleViewportHandle, PoleViewport3DProps
             mount: item.rig.mount,
             isSelected: item.isSelected,
             hasClearanceViolation: violatedSet.has(item.id),
+            ringColorHex: item.ringColorHex,
           });
         }
 

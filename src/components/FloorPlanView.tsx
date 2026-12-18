@@ -20,6 +20,7 @@ import type {
   LightingPreset,
   PoleClampResult,
   PoleContextMenuState,
+  PoleDistributionMode,
   PoleInstance,
   PoleRigConfig,
   RoomPoint2D,
@@ -29,6 +30,7 @@ import type {
 import {
   clampPolePosition,
   evaluateRoomPoleClearance,
+  getClearanceRingRadiusM,
   getWallClearanceMarginM,
   isDarkLighting,
   MAX_ROOM_SIZE_M,
@@ -72,6 +74,7 @@ interface FloorPlanViewProps {
   onChangeLighting: (lighting: LightingPreset) => void;
   onChangeRoomShape: (preset: RoomShapePresetId, wallCount: number) => void;
   onUpdateRoomPolygon: (polygon: RoomPoint2D[], commitRecenter?: boolean) => void;
+  onChangeDistribution: (mode: PoleDistributionMode) => void;
   onOpenContextMenu: (menu: PoleContextMenuState) => void;
   onNotify?: (message: string, tone?: ToastTone) => void;
   resetZoomSignal?: number;
@@ -91,6 +94,7 @@ export function FloorPlanView({
   onChangeLighting: _onChangeLighting,
   onChangeRoomShape,
   onUpdateRoomPolygon,
+  onChangeDistribution,
   onOpenContextMenu,
   onNotify,
   resetZoomSignal = 0,
@@ -157,10 +161,10 @@ export function FloorPlanView({
   }, []);
 
   const isCompactViewport = viewportSize.width < 640;
-  const padX = isCompactViewport ? 36 : 112;
-  const padY = isCompactViewport ? 32 : 72;
-  const dockSafeBottom = isCompactViewport ? 372 : 204;
-  const mobileTopOffset = isCompactViewport ? 116 : 10;
+  const padX = isCompactViewport ? 36 : 116;
+  const padY = isCompactViewport ? 32 : 86;
+  const dockSafeBottom = isCompactViewport ? 372 : 212;
+  const mobileTopOffset = isCompactViewport ? 116 : 22;
 
   const computedPlanRect = useMemo(() => {
     const raw = computeFloorPlanRect(
@@ -702,7 +706,8 @@ export function FloorPlanView({
   );
 
   const activePoleViolated = violatedSet.has(activePole.id);
-  const clearanceRadiusPx = wallMarginM * planRect.pxPerMeter;
+  const ringRadiusM = getClearanceRingRadiusM(config.clearanceRadiusM);
+  const clearanceRadiusPx = ringRadiusM * planRect.pxPerMeter;
   const vectorAngleRad = (34 * Math.PI) / 180;
   const vectorEndX = activePt.sx + Math.cos(vectorAngleRad) * clearanceRadiusPx;
   const vectorEndY = activePt.sy + Math.sin(vectorAngleRad) * clearanceRadiusPx;
@@ -937,11 +942,12 @@ export function FloorPlanView({
           )}
         </g>
 
-        {/* Clearance Circles for All Poles (unclipped so RED violation overflow past walls is unmistakably visible!) */}
+        {/* Clearance Circles for All Poles (exact X-POLE diameter = clearanceM, colored by Specification) */}
         {poles.map((pole) => {
           const pt = worldToFloorPlan(pole.x, pole.z, projRoomW, projRoomD, planRect);
           const isActive = pole.id === activePole.id;
           const isViolated = violatedSet.has(pole.id);
+          const specHex = pole.specColorHex || accentHex;
           const showRing =
             config.showClearanceRing || isActive || draggingPoleId === pole.id || isViolated;
           if (!showRing) return null;
@@ -953,27 +959,24 @@ export function FloorPlanView({
               r={clearanceRadiusPx}
               data-testid={`floor-plan-ring-${pole.id}`}
               data-violation={isViolated ? 'true' : 'false'}
+              data-spec-color={specHex}
               fill={
                 isViolated
                   ? 'rgba(239, 68, 68, 0.14)'
                   : isActive
-                    ? accentSoftFill
-                    : 'transparent'
+                    ? `${specHex}1c`
+                    : `${specHex}0b`
               }
               stroke={
                 isViolated
                   ? '#ef4444'
                   : dragBoundaryHit.pole && isActive
                     ? '#f59e0b'
-                    : isActive
-                      ? accentHex
-                      : isDark
-                        ? 'rgba(255,255,255,0.22)'
-                        : 'rgba(68,64,60,0.25)'
+                    : specHex
               }
-              strokeOpacity={isViolated ? 0.92 : isActive ? 0.55 : 0.7}
-              strokeWidth={isViolated ? 2.1 : isActive ? 1.5 : 1.1}
-              strokeDasharray="6 5"
+              strokeOpacity={isViolated ? 0.94 : isActive ? 0.88 : 0.48}
+              strokeWidth={isViolated ? 2.1 : isActive ? 1.8 : 1.15}
+              strokeDasharray="5 4"
               pointerEvents="none"
             />
           );
@@ -983,25 +986,25 @@ export function FloorPlanView({
         {clearanceRadiusPx > 28 && (
           <g pointerEvents="none">
             <line
-              x1={activePt.sx + Math.cos(vectorAngleRad) * 14}
-              y1={activePt.sy + Math.sin(vectorAngleRad) * 14}
+              x1={activePt.sx + Math.cos(vectorAngleRad) * 12}
+              y1={activePt.sy + Math.sin(vectorAngleRad) * 12}
               x2={vectorEndX}
               y2={vectorEndY}
-              stroke={activePoleViolated ? '#ef4444' : accentHex}
+              stroke={activePoleViolated ? '#ef4444' : activePole.specColorHex || accentHex}
               strokeOpacity={activePoleViolated ? 0.85 : 0.62}
-              strokeWidth={3.2}
+              strokeWidth={2.6}
               strokeDasharray="4 4"
               markerEnd="url(#clearance-arrowhead)"
             />
             <g
-              transform={`translate(${activePt.sx + Math.cos(vectorAngleRad) * (clearanceRadiusPx * 0.54) + 18}, ${
-                activePt.sy + Math.sin(vectorAngleRad) * (clearanceRadiusPx * 0.54) - 8
+              transform={`translate(${activePt.sx + Math.cos(vectorAngleRad) * (clearanceRadiusPx * 0.56) + 18}, ${
+                activePt.sy + Math.sin(vectorAngleRad) * (clearanceRadiusPx * 0.56) - 8
               })`}
             >
               <rect
-                x={-26}
+                x={-28}
                 y={-9}
-                width={52}
+                width={56}
                 height={17}
                 rx={4}
                 fill={
@@ -1029,7 +1032,7 @@ export function FloorPlanView({
                 fontFamily="var(--font-mono)"
                 fill={activePoleViolated ? '#ffffff' : dimTextColor}
               >
-                r {formatFloorPlanDim(wallMarginM, unit)}
+                Ø {formatFloorPlanDim(config.clearanceRadiusM, unit)}
               </text>
             </g>
           </g>
@@ -1297,7 +1300,7 @@ export function FloorPlanView({
           </>
         )}
 
-        {/* Draggable Pole Markers */}
+        {/* Draggable Pole Markers (Spec-colored highlights + S1-1..S2-1 identifiers) */}
         {poles.map((pole, idx) => {
           const pt = worldToFloorPlan(pole.x, pole.z, projRoomW, projRoomD, planRect);
           const isActive = pole.id === activePole.id;
@@ -1305,8 +1308,21 @@ export function FloorPlanView({
           const isHovered = hoveredPoleId === pole.id;
           const isViolated = violatedSet.has(pole.id);
           const finishSpec = POLE_FINISHES[pole.finish];
-          const tag = `P${idx + 1}`;
-          const markerAccent = isViolated ? '#ef4444' : accentHex;
+          const tag = pole.displayCode ?? `S1-${idx + 1}`;
+          const markerAccent = isViolated ? '#ef4444' : pole.specColorHex || accentHex;
+          const denseLayout = poles.length >= 12 || clearanceRadiusPx < 34;
+          const outerR = denseLayout
+            ? isActive || isHovered
+              ? 8
+              : 6.5
+            : isActive || isHovered
+              ? 10.5
+              : 8.5;
+          const innerR = denseLayout ? (isActive ? 4.8 : 4.0) : isActive ? 6.2 : 5;
+          const labelFontSize = denseLayout ? 9.5 : 11;
+          const labelY = denseLayout ? -12.5 : -16.5;
+          const badgeW = Math.max(denseLayout ? 28 : 34, tag.length * (denseLayout ? 6.2 : 7.2) + 8);
+          const badgeH = denseLayout ? 14 : 16;
 
           return (
             <g
@@ -1316,7 +1332,8 @@ export function FloorPlanView({
               tabIndex={0}
               role="button"
               data-testid={`floor-plan-pole-${idx + 1}`}
-              aria-label={`${pole.label} (${finishSpec.shortName}) at X ${pole.x.toFixed(2)}m, Z ${pole.z.toFixed(2)}m. Drag, arrow keys, or right-click to edit.`}
+              data-pole-code={tag}
+              aria-label={`${tag} (${finishSpec.shortName}) at X ${pole.x.toFixed(2)}m, Z ${pole.z.toFixed(2)}m. Drag, arrow keys, or right-click to edit.`}
               onPointerEnter={() => setHoveredPoleId(pole.id)}
               onPointerLeave={() =>
                 setHoveredPoleId((cur) => (cur === pole.id ? null : cur))
@@ -1329,39 +1346,55 @@ export function FloorPlanView({
               onKeyDown={(e) => handlePoleKeyDown(e, pole)}
               style={{ outline: 'none' }}
             >
-              <circle r={24} fill="transparent" />
+              <circle r={denseLayout ? 18 : 24} fill="transparent" />
 
               {(isActive || isHovered || isViolated) && (
                 <circle
-                  r={isDragging ? 20 : isHovered ? 18 : 16}
+                  r={denseLayout ? (isDragging ? 14 : 12) : isDragging ? 20 : isHovered ? 18 : 16}
                   fill={markerAccent}
                   fillOpacity={isDragging ? 0.28 : isHovered ? 0.22 : 0.16}
                 />
               )}
 
               <circle
-                r={isActive || isHovered ? 10.5 : 8.5}
+                r={outerR}
                 fill="#ffffff"
-                stroke={isActive || isHovered || isViolated ? markerAccent : '#57534e'}
-                strokeWidth={isActive || isViolated ? 2.5 : isHovered ? 2 : 1.5}
+                stroke={markerAccent}
+                strokeWidth={isActive || isViolated ? 2.4 : isHovered ? 2 : 1.5}
               />
-              <circle
-                r={isActive ? 6.2 : 5}
-                fill={isActive || isViolated ? markerAccent : finishSpec.swatchHex}
-              />
-              <circle r={2.2} fill={finishSpec.swatchHex} />
+              <circle r={innerR} fill={markerAccent} />
+              <circle r={denseLayout ? 1.6 : 2.1} fill={finishSpec.swatchHex} />
 
-              <text
-                x={0}
-                y={-18}
-                textAnchor="middle"
-                fontSize={12}
-                fontWeight={700}
-                fontFamily="var(--font-display)"
-                fill={isActive || isViolated ? markerAccent : dimTextColor}
-              >
-                {tag}
-              </text>
+              <g transform={`translate(0, ${labelY})`} pointerEvents="none">
+                <rect
+                  x={-badgeW / 2}
+                  y={-badgeH / 2 - 2.5}
+                  width={badgeW}
+                  height={badgeH}
+                  rx={badgeH / 2}
+                  fill={
+                    isActive || isViolated
+                      ? markerAccent
+                      : isDark
+                        ? 'rgba(15, 17, 26, 0.88)'
+                        : 'rgba(255, 255, 255, 0.94)'
+                  }
+                  stroke={markerAccent}
+                  strokeOpacity={isActive || isViolated ? 1 : 0.55}
+                  strokeWidth={isActive || isViolated ? 1.2 : 0.9}
+                />
+                <text
+                  x={0}
+                  y={0.8}
+                  textAnchor="middle"
+                  fontSize={labelFontSize}
+                  fontWeight={700}
+                  fontFamily="var(--font-mono)"
+                  fill={isActive || isViolated ? '#ffffff' : markerAccent}
+                >
+                  {tag}
+                </text>
+              </g>
             </g>
           );
         })}
@@ -1510,6 +1543,37 @@ export function FloorPlanView({
             </button>
           </div>
 
+          {/* Compact vs Spacious Pole Distribution Toggle */}
+          <div
+            className={`inline-flex items-center p-0.5 rounded-xl border ${surfaceToolbarClass}`}
+            role="group"
+            aria-label="Pole spacing distribution mode"
+            data-testid="floor-plan-distribution-toggle"
+          >
+            {(['compact', 'spacious'] as PoleDistributionMode[]).map((mode) => {
+              const active = (config.poleDistribution ?? 'spacious') === mode;
+              return (
+                <button
+                  key={mode}
+                  type="button"
+                  data-testid={`fp-dist-${mode}`}
+                  onClick={() => onChangeDistribution(mode)}
+                  aria-pressed={active}
+                  title={
+                    mode === 'compact'
+                      ? 'Compact: pack poles tightly at minimum clearance'
+                      : 'Spacious: spread poles evenly with extra breathing space'
+                  }
+                  className={`min-h-[30px] px-2 sm:px-2.5 rounded-lg border text-[11px] font-semibold capitalize transition-colors whitespace-nowrap ${
+                    active ? shapeBtnActive : `border-transparent ${toolBtnHover}`
+                  }`}
+                >
+                  {mode}
+                </button>
+              );
+            })}
+          </div>
+
           <div
             className={`inline-flex items-center p-0.5 rounded-xl border ${surfaceToolbarClass}`}
             role="group"
@@ -1550,15 +1614,15 @@ export function FloorPlanView({
               data-testid="floor-plan-add-pole"
               title={
                 canAddPole
-                  ? 'Add another pole within safe clearance'
-                  : `Room full — no open ${formatFloorPlanDim(wallMarginM, unit)} clearance slot left`
+                  ? 'Add another pole to active specification'
+                  : `Room full — no open ${formatFloorPlanDim(config.clearanceRadiusM, unit)} clearance slot left`
               }
               className={`min-h-[30px] px-2 sm:px-2.5 rounded-lg text-[11px] font-semibold inline-flex items-center gap-1 transition-colors whitespace-nowrap ${
                 canAddPole ? toolBtnHover : 'opacity-50'
               }`}
             >
               <Plus className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>{canAddPole ? 'Pole' : 'Full'}</span>
+              <span>{canAddPole ? '+1' : 'Full'}</span>
             </button>
           </div>
         </div>
