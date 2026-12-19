@@ -345,14 +345,17 @@ test('computeAssemblyOffsets seats all parts to zero when assembled and expands 
 });
 
 test('formatHeightMetricAndImperial and exportBOMToCSV output expected structure', () => {
-  const formatted = formatHeightMetricAndImperial(274);
-  assert.ok(formatted.includes('2.74m'));
-  assert.ok(formatted.includes('9′'));
+  assert.equal(DEFAULT_CONFIG.ceilingHeightCm, 305);
+  assert.equal(DEFAULT_CONFIG.lighting, 'mood-neon');
+
+  const formatted = formatHeightMetricAndImperial(305);
+  assert.ok(formatted.includes('3.05m'));
+  assert.ok(formatted.includes('10′'));
 
   const bom = generateBOM(DEFAULT_CONFIG);
   const csv = exportBOMToCSV(bom, DEFAULT_CONFIG);
   assert.ok(csv.includes('SKU,Component,Material,Qty'));
-  assert.ok(csv.includes('XP-125-CHR-45'));
+  assert.ok(csv.includes('XP-400-CHR-45'));
 });
 
 test('cushion automatically bridges difference whenever pole height is below ceiling', () => {
